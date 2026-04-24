@@ -3,13 +3,13 @@
 
 # %% [code cell 1]
 import argparse
-import os, glob, re
+import os, re
 import numpy as np
 import matplotlib as mpl
+mpl.use("Agg")
 import matplotlib.pyplot as plt # Plotting interface
 from astropy.io import fits
 from scipy.optimize import minimize
-from matplotlib.cm import get_cmap
 from scipy.signal import find_peaks
 from matplotlib.backends.backend_pdf import PdfPages
 from mpl_toolkits.axes_grid1.inset_locator import inset_axes
@@ -18,6 +18,28 @@ from scipy.optimize import curve_fit
 from scipy.special import erf
 import warnings
 from pathlib import Path
+try:
+    from tqdm.auto import tqdm
+except Exception:
+    class tqdm:  # type: ignore[no-redef]
+        def __init__(self, iterable=None, **kwargs):
+            self.iterable = iterable
+
+        def __iter__(self):
+            return iter(self.iterable if self.iterable is not None else [])
+
+        def set_postfix(self, *args, **kwargs):
+            return None
+
+        def set_postfix_str(self, *args, **kwargs):
+            return None
+
+        def close(self):
+            return None
+
+        @staticmethod
+        def write(message):
+            print(message)
 
 plt.rcParams['figure.dpi'] = 400
 mpl.rcParams['figure.max_open_warning'] = 0
@@ -57,41 +79,41 @@ def select_items(specifier, available_items, item_label):
     return normalized
 
 
-def discover_campaign_dirs(root_dir):
+def discover_dataset_dirs(root_dir):
     """
-    Discover simulation campaign directories.
+    Discover simulation dataset directories that contain DU folders.
 
     Supports both of these layouts:
     - root/du1, root/du2, root/du3
-    - root/<campaign>/du1, root/<campaign>/du2, root/<campaign>/du3
+    - root/<dataset>/du1, root/<dataset>/du2, root/<dataset>/du3
     """
     root_dir = Path(root_dir).expanduser()
     if not root_dir.is_dir():
         raise FileNotFoundError(f"Root directory '{root_dir}' not found.")
 
-    campaign_dirs = {}
+    dataset_dirs = {}
 
     direct_du_dirs = sorted(
-        child.name for child in root_dir.iterdir()
-        if child.is_dir() and child.name.lower().startswith('du')
+        entry.name for entry in root_dir.iterdir()
+        if entry.is_dir() and entry.name.lower().startswith('du')
     )
     if direct_du_dirs:
-        campaign_dirs['root'] = root_dir
+        dataset_dirs['root'] = root_dir
 
-    for child in sorted(root_dir.iterdir()):
-        if not child.is_dir() or child.name.lower().startswith('du'):
+    for entry in sorted(root_dir.iterdir()):
+        if not entry.is_dir() or entry.name.lower().startswith('du'):
             continue
-        child_du_dirs = sorted(
-            grandchild.name for grandchild in child.iterdir()
-            if grandchild.is_dir() and grandchild.name.lower().startswith('du')
+        dataset_du_dirs = sorted(
+            du_dir.name for du_dir in entry.iterdir()
+            if du_dir.is_dir() and du_dir.name.lower().startswith('du')
         )
-        if child_du_dirs:
-            campaign_dirs[child.name] = child
+        if dataset_du_dirs:
+            dataset_dirs[entry.name] = entry
 
-    if not campaign_dirs:
-        raise ValueError(f"No campaign directories with DU subfolders found in '{root_dir}'.")
+    if not dataset_dirs:
+        raise ValueError(f"No simulation dataset directories with DU folders found in '{root_dir}'.")
 
-    return campaign_dirs
+    return dataset_dirs
 
 
 def build_du_label(selected_dus, all_dus):
@@ -103,30 +125,28 @@ def build_du_label(selected_dus, all_dus):
     return f'du-{"-".join(sorted(selected_dus))}'
 
 
-def list_sim_fits(root_dir, du_specifier='all', campaign_name=None, pattern='sim_*_pol_recon*.fits'):
+def list_sim_fits(root_dir, du_specifier='all', dataset_name=None, pattern='sim_*_pol_recon*.fits'):
     """
     Return a selection label and sorted FITS paths.
 
     Parameters
     ----------
     root_dir : str or Path
-        Directory containing DU subfolders.
+        Directory containing DU folders.
     du_specifier : str or list, optional
-        If 'all', searches all 'du*' subfolders.
-        If a string like 'du1', searches only that subfolder.
-        If a list like ['du1', 'du2'], searches those subfolders.
+        If 'all', searches all 'du*' folders.
+        If a string like 'du1', searches only that DU folder.
+        If a list like ['du1', 'du2'], searches those DU folders.
         Defaults to 'all'.
-    campaign_name : str, optional
-        Campaign label used in output naming.
+    dataset_name : str, optional
+        Dataset label used in output naming.
     pattern : str, optional
         The glob pattern for FITS files.
 
     Returns
     -------
     selection_label : str
-        Output label including campaign and DU selection.
-    du_label : str
-        A label representing the processed DUs.
+        Output label including dataset and DU selection.
     files : list
         A sorted list of found FITS file paths.
     """
@@ -135,11 +155,11 @@ def list_sim_fits(root_dir, du_specifier='all', campaign_name=None, pattern='sim
         raise FileNotFoundError(f"Root directory '{root_dir}' not found.")
 
     all_dus = sorted(
-        child.name for child in root_dir.iterdir()
-        if child.is_dir() and child.name.lower().startswith('du')
+        entry.name for entry in root_dir.iterdir()
+        if entry.is_dir() and entry.name.lower().startswith('du')
     )
     if not all_dus:
-        raise ValueError(f"No DU subfolders found in '{root_dir}'.")
+        raise ValueError(f"No DU folders found in '{root_dir}'.")
 
     subdirs_to_search = select_items(du_specifier, all_dus, 'DU')
     du_label = build_du_label(subdirs_to_search, all_dus)
@@ -147,12 +167,12 @@ def list_sim_fits(root_dir, du_specifier='all', campaign_name=None, pattern='sim
     for sd in subdirs_to_search:
         files.extend(str(path) for path in sorted((root_dir / sd).glob(pattern)))
 
-    selection_label = du_label if campaign_name in (None, '', 'root') else f'{campaign_name}-{du_label}'
+    selection_label = du_label if dataset_name in (None, '', 'root') else f'{dataset_name}-{du_label}'
 
     if not files:
         print(f"Warning: No FITS files found for '{selection_label}' with pattern '{pattern}' in {root_dir}.")
 
-    return selection_label, du_label, sorted(files)
+    return selection_label, sorted(files)
 
 def parse_energy(fname):
     """Extract energy in keV from 'sim_01000_...' filename."""
@@ -332,22 +352,23 @@ def find_pi_peak_band(pi, bin_width=1, min_prominence=0.1, tail_frac=0.3):
         return float(edges[0]), float(edges[-1])
     return float(low_edge), float(high_edge)
 
-def get_combined_data(file_list):
+def get_combined_data(file_list, log=None):
     """Reads FITS data from multiple files and concatenates them."""
     all_data = []
-    print(f"    Combining data from {len(file_list)} file(s)...")
     for fname in file_list:
         try:
             all_data.append(fits.getdata(fname, 1))
         except Exception as e:
-            print(f"    Warning: Could not read {os.path.basename(fname)}: {e}")
+            if log is not None:
+                log(f"Warning: Could not read {os.path.basename(fname)}: {e}")
     if not all_data:
         return None
     # Ensure all data tables have the same columns before concatenating
     if len(all_data) > 1:
         first_dtype = all_data[0].dtype
         if not all(d.dtype == first_dtype for d in all_data[1:]):
-            print("    Warning: FITS files have different structures. Cannot combine.")
+            if log is not None:
+                log("Warning: FITS files have different structures. Cannot combine.")
             # For now, we'll return None to indicate failure.
             return None
     return np.concatenate(all_data)
@@ -362,25 +383,29 @@ def step_plot(x, y, binwidth):
         ysteps += [yi, yi]
     return xsteps, ysteps
 
-# Plot XY vs Time and φ vs α (Unchanged, but not explicitly used by generate_summary_plots)
+# Retained as a science/diagnostic helper even though the batch CLI does not call it.
 def plot_xy_vs_t(d, pi_min, pi_max, alpha_min, title):
     """Generates plots for XY vs Time and phi vs alpha."""
-    # Extract data; bgflag is False by default here
     pi, nrg_pi, alpha, phi = extract_common_data(d, pi_min, pi_max, bgflag=False)
-    time0 = d['TIME'] - np.min(d['TIME'])  # Normalize time to start from 0
-    X, Y = d['ABSX'], d['ABSY']  # Absolute X and Y coordinates
-    figs = []  # List to store generated figures
+    time0 = d['TIME'] - np.min(d['TIME'])
+    X, Y = d['ABSX'], d['ABSY']
+    figs = []
 
-    # φ histogram
-    dphi = 0.001 * np.pi  # Bin width for phi histogram
-    phist, edges = np.histogram(phi, bins=np.arange(-np.pi, np.pi + dphi, dphi))  # Compute phi histogram
-    pval = (edges[:-1] + edges[1:]) / 2  # Phi bin centers
-    xs, ys = step_plot(pval, phist, dphi)  # Get step plot coordinates
-    fig, ax = plt.subplots(); ax.plot(xs, ys); ax.set(title=f'{title} – φ dist', xlabel='φ'); figs.append(fig)
+    fig, ax = plt.subplots()
+    ax.scatter(time0, X, s=1)
+    ax.set(title=f'{title} – X vs Time', xlabel='Time', ylabel='X')
+    figs.append(fig)
 
-    # φ vs α scatter plot
-    fig, ax = plt.subplots(); ax.scatter(phi, alpha, s=1)  # s=1 for small marker size
-    ax.set(title=f'{title} – φ vs α', xlabel='φ', ylabel='α'); figs.append(fig)
+    fig, ax = plt.subplots()
+    ax.scatter(time0, Y, s=1)
+    ax.set(title=f'{title} – Y vs Time', xlabel='Time', ylabel='Y')
+    figs.append(fig)
+
+    fig, ax = plt.subplots()
+    ax.scatter(phi, alpha, s=1)
+    ax.set(title=f'{title} – φ vs α', xlabel='φ', ylabel='α')
+    figs.append(fig)
+
     return figs
 
 # Plot PI & α distributions (Unchanged)
@@ -454,21 +479,35 @@ def plot_pi_alpha(d, pi_min, pi_max, title, dist_component='Full', a_color='blue
 
 def minimizer(func, p0, args=(), tol=1e-6):
     """Wrapper for scipy.optimize.minimize using Nelder-Mead method."""
-    # Perform minimization
-    res = minimize(func, p0, args=args, method='Nelder-Mead', tol=tol)
-    return res.x  # Return the optimal parameters
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        res = minimize(func, p0, args=args, method='Nelder-Mead', tol=tol)
+    x = np.asarray(res.x, dtype=float)
+    if not np.all(np.isfinite(x)):
+        return np.asarray(p0, dtype=float)
+    return x
 
 def safe_polar_likelihood_1d(param, ci):
     """Calculates -2*log-likelihood for 1D polarization, with penalty for invalid parameters."""
-    # param is modulation factor mu, ci is cos(2*phase_i)
-    val = 1 + param * ci  # Argument of the logarithm in likelihood function
-    # If any argument is non-positive, return a large penalty value (high cost)
-    if np.any(val <= 0):
-        return 1e6 + 1e3 * abs(param)
-    return -2 * np.sum(np.log(val))  # Standard -2*log-likelihood
+    param = np.asarray(param, dtype=float)
+    ci = np.asarray(ci, dtype=float)
+    if not np.all(np.isfinite(param)):
+        return 1e9
+
+    with np.errstate(over='ignore', invalid='ignore'):
+        val = 1 + param * ci
+    if np.any(~np.isfinite(val)) or np.any(val <= 0):
+        scale = float(np.sum(np.abs(np.nan_to_num(param, nan=1e3, posinf=1e3, neginf=1e3))))
+        return 1e6 + 1e3 * scale
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+        like = -2 * np.sum(np.log(val))
+    return float(like) if np.isfinite(like) else 1e9
 
 def invert_matrix(matrix):
     """Safely inverts a matrix, handling potential LinAlgError."""
+    if not np.all(np.isfinite(matrix)):
+        return 1, None
     try:
         return 0, np.linalg.inv(matrix)  # Return 0 (success) and inverted matrix
     except np.linalg.LinAlgError:
@@ -476,31 +515,48 @@ def invert_matrix(matrix):
 
 def polar_likelihood(param, evtq, evtu):
     """Calculates -2*log-likelihood for Stokes Q, U parameters."""
-    q, u = param  # Unpack Stokes Q and U from parameters
-    arg = 1 + q*evtq + u*evtu  # Argument of log: 1 + Q*cos(2*phi) + U*sin(2*phi)
-    # Raise error if any argument is non-positive (log undefined)
-    if np.any(arg <= 0):
-        raise ValueError("Non-positive argument encountered in log")
-    return -2 * np.sum(np.log(arg))  # Sum of -2*log values for all events
+    param = np.asarray(param, dtype=float)
+    if not np.all(np.isfinite(param)):
+        raise ValueError("Non-finite parameter encountered in likelihood")
 
+    q, u = param  # Unpack Stokes Q and U from parameters
+    with np.errstate(over='ignore', invalid='ignore'):
+        arg = 1 + q*evtq + u*evtu  # Argument of log: 1 + Q*cos(2*phi) + U*sin(2*phi)
+    if np.any(~np.isfinite(arg)) or np.any(arg <= 0):
+        raise ValueError("Non-positive argument encountered in log")
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+        like = -2 * np.sum(np.log(arg))
+    if not np.isfinite(like):
+        raise ValueError("Non-finite likelihood encountered")
+    return float(like)  # Sum of -2*log values for all events
+
+# Retained as a science helper for direct fitting in (P, EVPA) space.
 def polar_evpa_likelihood(param, evtq, evtu):
     """Calculates -2*log-likelihood for polarization degree (P) and angle (EVPA)."""
-    dtor = np.pi/180.0  # Degrees to radians conversion factor
-    # Convert P, EVPA to Q, U
-    q = param[0]*np.cos(2*param[1]*dtor)  # param[0] is P, param[1] is EVPA
+    dtor = np.pi/180.0
+    q = param[0]*np.cos(2*param[1]*dtor)
     u = param[0]*np.sin(2*param[1]*dtor)
-    arg = 1 + q*evtq + u*evtu  # Argument of log
-    # Raise error if any argument is non-positive
+    arg = 1 + q*evtq + u*evtu
     if np.any(arg <= 0):
         raise ValueError("Non-positive argument encountered in log")
-    return -2 * np.sum(np.log(arg))  # Sum of -2*log values
+    return -2 * np.sum(np.log(arg))
 
 def pderiv(func, x, i, dx):
     """Computes partial derivative of func w.r.t. x[i] using central difference."""
+    if not np.isfinite(dx) or dx == 0:
+        return np.nan
     x0, x1 = x.copy(), x.copy()  # Create copies of parameter vector
     x0[i] -= 0.5*dx  # Perturb parameter x[i] backward
     x1[i] += 0.5*dx  # Perturb parameter x[i] forward
-    return (func(x1) - func(x0)) / dx  # Central difference formula
+    try:
+        f0 = func(x0)
+        f1 = func(x1)
+    except Exception:
+        return np.nan
+    if not np.isfinite(f0) or not np.isfinite(f1):
+        return np.nan
+    return (f1 - f0) / dx  # Central difference formula
 
 def pderiv2(func, x, dx):
     """Computes the Hessian matrix (matrix of second partial derivatives) of func."""
@@ -509,12 +565,18 @@ def pderiv2(func, x, dx):
     # Iterate over upper triangle of the Hessian
     for i in range(n):
         for j in range(i, n):
+            if not np.isfinite(dx[i]) or dx[i] == 0 or not np.isfinite(dx[j]) or dx[j] == 0:
+                H[i,j] = np.nan
+                continue
             x0, x1 = x.copy(), x.copy()
             # Perturb x[i] to compute derivative w.r.t x[j]
             x0[i] -= 0.5*dx[i]; x1[i] += 0.5*dx[i]
             # Compute partial derivative of (d func / d x[j]) at x0 and x1
             pd0 = pderiv(func, x0, j, dx[j])
             pd1 = pderiv(func, x1, j, dx[j])
+            if not np.isfinite(pd0) or not np.isfinite(pd1):
+                H[i,j] = np.nan
+                continue
             # Second derivative (d^2 func / dx[i]dx[j])
             H[i,j] = (pd1 - pd0)/dx[i]
     # Symmetrize the Hessian (H[j,i] = H[i,j])
@@ -549,6 +611,8 @@ def likelihood(evtq, evtu):
         qu = qu0.copy()  # Use initial estimates
     except Exception:  # Catch other minimization errors
         qu = qu0.copy()  # Use initial estimates
+    if not np.all(np.isfinite(qu)):
+        qu = qu0.copy()
 
     # Error estimation from Hessian matrix of the likelihood function
     qu_err_fit = qu_err_init.copy()  # Default to initial error estimates
@@ -557,7 +621,7 @@ def likelihood(evtq, evtu):
         hess_dx = qu_err_init if np.all(np.isfinite(qu_err_init)) and np.all(qu_err_init > 0) else np.ones_like(qu_err_init)*1e-3
         # Compute Hessian (0.5 factor for -2logL)
         H = 0.5 * pderiv2(lambda x: polar_likelihood(x, evtq, evtu), qu, hess_dx)
-        err_code, M = invert_matrix(H)  # Invert Hessian to get covariance matrix
+        _, M = invert_matrix(H)  # Invert Hessian to get covariance matrix
         if M is not None:  # If inversion successful
             qu_err_fit = np.sqrt(np.abs(np.diag(M)))  # Errors are sqrt of diagonal elements
         else:  # If inversion failed
@@ -566,8 +630,8 @@ def likelihood(evtq, evtu):
         qu_err_fit = np.array([np.nan, np.nan])
 
     # Calculate polarization degree (poln) and electric vector position angle (evpa)
-    poln = np.linalg.norm(qu)  # Polarization degree: sqrt(Q^2 + U^2)
-    evpa = 0.5 * np.arctan2(qu[1], qu[0]) * (180.0/np.pi)  # EVPA in degrees
+    poln = np.linalg.norm(qu) if np.all(np.isfinite(qu)) else np.nan  # Polarization degree
+    evpa = 0.5 * np.arctan2(qu[1], qu[0]) * (180.0/np.pi) if np.all(np.isfinite(qu)) else np.nan
 
     # Minimum Detectable Polarization (MDP) estimate
     mdp = 4.29/np.sqrt(sumq2+sumu2) if sumq2+sumu2>0 else np.nan
@@ -575,7 +639,7 @@ def likelihood(evtq, evtu):
     # Return initial Q,U (qu0), their errors (qe0=qu_err_init),
     return qu0, qu_err_init, qu, qu_err_fit, poln, np.nan, evpa, np.nan, np.nan, mdp
 
-def fit_mu_alpha(d, pi_min, pi_max, nalpha, title, bgflag=False):
+def fit_mu_alpha(d, pi_min, pi_max, nalpha, title, bgflag=False, make_plots=True):
     """
     IDL-style fit_mu_alpha for SIM data, full-PI.
     Fits modulation factor mu in bins of alpha.
@@ -583,7 +647,7 @@ def fit_mu_alpha(d, pi_min, pi_max, nalpha, title, bgflag=False):
     Returns: (outputs_dict, list_of_figures)
     """
     # 1) Extract common data arrays (pi, energy, alpha, phi)
-    pi, nrg_pi, alpha, phi = extract_common_data(d, pi_min, pi_max, bgflag)
+    _, _, alpha, phi = extract_common_data(d, pi_min, pi_max, bgflag)
     figs = []  # Initialize list to store figures
 
     # 3) Phi distribution + model (Step 2 from IDL might be implicit or handled elsewhere)
@@ -601,10 +665,11 @@ def fit_mu_alpha(d, pi_min, pi_max, nalpha, title, bgflag=False):
             "mu_bins": np.full(nalpha, np.nan), "mu_bins_err": np.full(nalpha, np.nan),
             "nevt_bins": np.zeros(nalpha, int)
         }
-        # Create an empty placeholder plot for phi distribution
-        phi_fig, phi_ax = plt.subplots()
-        phi_ax.set(title=rf"{title} – $\phi$ Dist. (No Data)", xlabel=r"$\phi$")
-        figs.append(phi_fig)
+        if make_plots:
+            # Create an empty placeholder plot for phi distribution
+            phi_fig, phi_ax = plt.subplots()
+            phi_ax.set(title=rf"{title} – $\phi$ Dist. (No Data)", xlabel=r"$\phi$")
+            figs.append(phi_fig)
         return outputs, figs
 
     # Calculate overall Q, U, polarization, etc. using the likelihood function
@@ -620,14 +685,15 @@ def fit_mu_alpha(d, pi_min, pi_max, nalpha, title, bgflag=False):
     else:  # If no phi values, fill model with NaNs
         model.fill(np.nan)
 
-    # Plot phi distribution with the fitted model
-    xs2, ys2 = step_plot(phival, phist, dphi)  # Coordinates for step plot of histogram
-    phi_fig, phi_ax = plt.subplots()
-    phi_ax.plot(xs2, ys2, 'darkseagreen', alpha=0.75, label="Data")  # Plot histogram
-    phi_ax.plot(phival, model, 'k', label="Model")  # Plot model
-    phi_ax.set(title=rf"{title} – $\phi$ Dist.", xlabel=r"$\phi$")
-    # phi_ax.legend() # Optional: add legend if desired
-    figs.append(phi_fig)
+    if make_plots:
+        # Plot phi distribution with the fitted model
+        xs2, ys2 = step_plot(phival, phist, dphi)  # Coordinates for step plot of histogram
+        phi_fig, phi_ax = plt.subplots()
+        phi_ax.plot(xs2, ys2, 'darkseagreen', alpha=0.75, label="Data")  # Plot histogram
+        phi_ax.plot(phival, model, 'k', label="Model")  # Plot model
+        phi_ax.set(title=rf"{title} – $\phi$ Dist.", xlabel=r"$\phi$")
+        # phi_ax.legend() # Optional: add legend if desired
+        figs.append(phi_fig)
 
     # Handle qu being all NaNs (e.g., if likelihood fit failed or no data)
     phase = (phi - 0.5*np.arctan2(qu[1], qu[0])) % np.pi if not np.all(np.isnan(qu)) else np.full_like(phi, np.nan)
@@ -639,6 +705,7 @@ def fit_mu_alpha(d, pi_min, pi_max, nalpha, title, bgflag=False):
     nevt    = np.zeros(nalpha, int)  # Initialize array for number of events in alpha bins
 
     MIN_EVENTS = 100  # Minimum number of events required in an alpha bin to perform fit
+    phase_is_invalid = np.all(np.isnan(phase))
 
     # Iterate over alpha bins to fit mu
     for i, ac in enumerate(alpha_centers):
@@ -647,7 +714,7 @@ def fit_mu_alpha(d, pi_min, pi_max, nalpha, title, bgflag=False):
         nevt[i] = sel.size  # Number of events in this bin
 
         # Only fit this bin if enough events and phase is valid
-        if nevt[i] < MIN_EVENTS or np.all(np.isnan(phase)):
+        if nevt[i] < MIN_EVENTS or phase_is_invalid:
             mu_bins[i] = np.nan  # Not enough events or invalid phase, set mu to NaN
             continue  # Skip to next alpha bin
 
@@ -660,21 +727,21 @@ def fit_mu_alpha(d, pi_min, pi_max, nalpha, title, bgflag=False):
         denom = np.sum(ci*ci/((1+mu_bins[i]*ci)**2))  # Denominator for error calculation
         mu_err[i] = np.sqrt(1/denom) if denom>0 else np.nan
 
-        # (Currently, this plot is generated for every valid bin)
-        pbin = 0.01*np.pi  # Bin width for phase histogram in this alpha bin
-        ph2, ed2 = np.histogram(phase[sel], bins=np.arange(0,np.pi+pbin,pbin))  # Histogram of aligned phases
-        pv2 = (ed2[:-1]+ed2[1:])/2  # Phase bin centers
-        norm = ph2/ph2.sum() if ph2.sum() > 0 else ph2  # Normalized counts (density)
-        model_ph = 0.01*(1+mu_bins[i]*np.cos(2*pv2))  # Model for phase distribution: (1 + mu*cos(2*phase_val)) * dPhase
+        if make_plots:
+            pbin = 0.01*np.pi  # Bin width for phase histogram in this alpha bin
+            ph2, ed2 = np.histogram(phase[sel], bins=np.arange(0,np.pi+pbin,pbin))  # Histogram of aligned phases
+            pv2 = (ed2[:-1]+ed2[1:])/2  # Phase bin centers
+            norm = ph2/ph2.sum() if ph2.sum() > 0 else ph2  # Normalized counts (density)
+            model_ph = 0.01*(1+mu_bins[i]*np.cos(2*pv2))  # Model for phase distribution: (1 + mu*cos(2*phase_val)) * dPhase
 
-        fig, ax = plt.subplots()
-        xs3, ys3 = step_plot(pv2, norm, pbin)  # Coordinates for step plot
-        ax.plot(xs3, ys3, 'darkseagreen', label="Data")
-        ax.plot(pv2, model_ph, 'k--', label=rf"$\mu={mu_bins[i]:.2f}$")  # Plot model with fitted mu
-        ax.set(title=f"{title} – {ac-dalpha/2:.1f}<α<{ac+dalpha/2:.1f}",
-               xlabel="Phase (rel. to EVPA)", ylabel="Normalized Counts")
-        ax.legend()
-        figs.append(fig)
+            fig, ax = plt.subplots()
+            xs3, ys3 = step_plot(pv2, norm, pbin)  # Coordinates for step plot
+            ax.plot(xs3, ys3, 'darkseagreen', label="Data")
+            ax.plot(pv2, model_ph, 'k--', label=rf"$\mu={mu_bins[i]:.2f}$")  # Plot model with fitted mu
+            ax.set(title=f"{title} – {ac-dalpha/2:.1f}<α<{ac+dalpha/2:.1f}",
+                   xlabel="Phase (rel. to EVPA)", ylabel="Normalized Counts")
+            ax.legend()
+            figs.append(fig)
 
     # Store results in a dictionary
     outputs = {
@@ -951,7 +1018,17 @@ def generate_summary_sim_plots(energies_list, peak_results_list, low_results_lis
                         p0_erf[1] = last_successful_ebreak_peak
                     
                     bounds_erf = (lower_bounds, upper_bounds)
-                    popt_erf, _ = curve_fit(peak_with_erf_tail, x_peak, y_peak, p0=p0_erf, sigma=yerr_peak, maxfev=10000, bounds=bounds_erf)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        popt_erf, _ = curve_fit(
+                            peak_with_erf_tail,
+                            x_peak,
+                            y_peak,
+                            p0=p0_erf,
+                            sigma=yerr_peak,
+                            maxfev=10000,
+                            bounds=bounds_erf,
+                        )
                     
                     ax_bin.plot(e_fit_plot, peak_with_erf_tail(e_fit_plot, *popt_erf), color='k', ls='-', lw=2)
                     erf_tail_params_this_bin = popt_erf
@@ -976,7 +1053,17 @@ def generate_summary_sim_plots(energies_list, peak_results_list, low_results_lis
                         p0_erf_low[1] = last_successful_ebreak_low
                     
                     bounds_erf_low = (lower_bounds_low, upper_bounds_low)
-                    popt_erf_low, _ = curve_fit(peak_with_erf_tail, x_low, y_low, p0=p0_erf_low, sigma=yerr_low, maxfev=10000, bounds=bounds_erf_low)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        popt_erf_low, _ = curve_fit(
+                            peak_with_erf_tail,
+                            x_low,
+                            y_low,
+                            p0=p0_erf_low,
+                            sigma=yerr_low,
+                            maxfev=10000,
+                            bounds=bounds_erf_low,
+                        )
                     
                     ax_bin.plot(e_fit_plot, peak_with_erf_tail(e_fit_plot, *popt_erf_low), color='k', ls='--', lw=1.5)
                     erf_tail_params_this_bin_low = popt_erf_low
@@ -1051,7 +1138,7 @@ def summarize_tail_alpha(outputs_low, pi_low, alpha_low, non_lo, non_hi, n_tail_
 
 
 def describe_selection(selection_label, fits_files):
-    """Print a compact summary of a campaign selection."""
+    """Print a compact summary of a dataset selection."""
     energies = sorted({
         parse_energy(fname) for fname in fits_files
         if not np.isnan(parse_energy(fname))
@@ -1065,11 +1152,11 @@ def describe_selection(selection_label, fits_files):
         print(f"{selection_label}: {len(fits_files)} FITS files, no parseable energies found")
 
 
-def process_selection(campaign_root, campaign_name, du_specifier, working_dir, plot_output_dir,
+def process_selection(dataset_root, dataset_name, du_specifier, working_dir, plot_output_dir,
                       force_recompute=False, generate_individual_plots=True):
-    """Process one campaign/DU selection end to end."""
-    selection_label, _, fits_files = list_sim_fits(
-        campaign_root, du_specifier=du_specifier, campaign_name=campaign_name
+    """Process one dataset/DU selection end to end."""
+    selection_label, fits_files = list_sim_fits(
+        dataset_root, du_specifier=du_specifier, dataset_name=dataset_name
     )
 
     print(f"\n--- Processing {selection_label} ---")
@@ -1077,7 +1164,7 @@ def process_selection(campaign_root, campaign_name, du_specifier, working_dir, p
         print("--- Caching is OFF (force_recompute = True) ---")
 
     if not fits_files:
-        print(f"No FITS files found for {selection_label} in {campaign_root}. Skipping.")
+        print(f"No FITS files found for {selection_label} in {dataset_root}. Skipping.")
         return False
 
     files_by_energy = defaultdict(list)
@@ -1099,6 +1186,7 @@ def process_selection(campaign_root, campaign_name, du_specifier, working_dir, p
     all_energies_for_selection = []
     all_peak_results_for_selection = []
     all_low_results_for_selection = []
+    stats = {"cached": 0, "computed": 0, "skipped": 0, "errors": 0}
 
     output_pdf_individual = plot_output_dir / f'process-all-sim-{selection_label}.pdf'
     pdf = None
@@ -1107,15 +1195,14 @@ def process_selection(campaign_root, campaign_name, du_specifier, working_dir, p
         print(f"Individual plots: {output_pdf_individual}")
         pdf = PdfPages(output_pdf_individual)
 
-    for e_kev_current_file in all_energies_found:
+    progress = tqdm(all_energies_found, desc=selection_label, unit="energy", dynamic_ncols=True)
+    for e_kev_current_file in progress:
         base_name = f"sim-{e_kev_current_file*1000:05.0f}-{selection_label}"
         cache_path_peak = cache_dir / f"{base_name}-peak.npz"
         cache_path_low = cache_dir / f"{base_name}-low.npz"
 
         try:
             if cache_path_peak.exists() and cache_path_low.exists() and not force_recompute:
-                print(f"Loading {e_kev_current_file:.2f} keV from cache...")
-
                 with np.load(cache_path_peak, allow_pickle=True) as data:
                     outputs_peak = {key: data[key].item() if data[key].ndim == 0 else data[key] for key in data}
                 with np.load(cache_path_low, allow_pickle=True) as data:
@@ -1124,31 +1211,41 @@ def process_selection(campaign_root, campaign_name, du_specifier, working_dir, p
                 all_energies_for_selection.append(e_kev_current_file)
                 all_peak_results_for_selection.append(outputs_peak)
                 all_low_results_for_selection.append(outputs_low)
+                stats["cached"] += 1
+                progress.set_postfix_str(f"{e_kev_current_file:.2f} keV", refresh=False)
                 continue
 
-            print(f"Processing {e_kev_current_file:.2f} keV...")
-
             current_files = files_by_energy[e_kev_current_file]
-            d = get_combined_data(current_files)
+            d = get_combined_data(
+                current_files,
+                log=lambda msg, e=e_kev_current_file: tqdm.write(f"{selection_label} {e:.2f} keV: {msg}")
+            )
             if d is None:
-                print(f"    Warning: No data loaded for {e_kev_current_file:.2f} keV.")
+                stats["skipped"] += 1
+                tqdm.write(f"{selection_label} {e_kev_current_file:.2f} keV: no data loaded")
+                progress.set_postfix_str(f"{e_kev_current_file:.2f} keV", refresh=False)
                 continue
 
             pi_full, _, _, _ = extract_common_data(d, 1, 374, bgflag=False)
             if len(pi_full) == 0:
-                print(f"    Warning: No data in full PI range for {e_kev_current_file:.2f} keV.")
+                stats["skipped"] += 1
+                tqdm.write(f"{selection_label} {e_kev_current_file:.2f} keV: no data in full PI range")
+                progress.set_postfix_str(f"{e_kev_current_file:.2f} keV", refresh=False)
                 continue
 
             peak_lo, peak_hi = find_pi_peak_band(pi_full, bin_width=1, min_prominence=0.1)
             non_lo, non_hi = 1, peak_lo
-            print(f"    PI Bands - Peak: {peak_lo:.1f}-{peak_hi:.1f}, Tail: {non_lo:.1f}-{non_hi:.1f}")
 
             base_title = f"SIM {e_kev_current_file:.2f} keV ({selection_label}) "
             title_non = f"{base_title}– Tail PI {int(non_lo)}–{int(non_hi)}"
             title_pk = f"{base_title}– PI {int(peak_lo)}–{int(peak_hi)}"
 
-            outputs_peak, fit_figs_peak = fit_mu_alpha(d, peak_lo, peak_hi, nalpha=10, title=title_pk)
-            outputs_low, fit_figs_low = fit_mu_alpha(d, non_lo, non_hi, nalpha=10, title=title_non)
+            outputs_peak, fit_figs_peak = fit_mu_alpha(
+                d, peak_lo, peak_hi, nalpha=10, title=title_pk, make_plots=generate_individual_plots
+            )
+            outputs_low, fit_figs_low = fit_mu_alpha(
+                d, non_lo, non_hi, nalpha=10, title=title_non, make_plots=generate_individual_plots
+            )
 
             pi_low, _, alpha_low, _ = extract_common_data(d, non_lo, non_hi, bgflag=False)
             summarize_tail_alpha(outputs_low, pi_low, alpha_low, non_lo, non_hi)
@@ -1159,7 +1256,7 @@ def process_selection(campaign_root, campaign_name, du_specifier, working_dir, p
 
             np.savez_compressed(cache_path_peak, **outputs_peak)
             np.savez_compressed(cache_path_low, **outputs_low)
-            print("    Saved to cache.")
+            stats["computed"] += 1
 
             if pdf:
                 figs_full = plot_pi_alpha(d, 1, 374, base_title + '- PI 1-374')
@@ -1185,8 +1282,13 @@ def process_selection(campaign_root, campaign_name, du_specifier, working_dir, p
                 for fig in fit_figs_low or []:
                     plt.close(fig)
 
+            progress.set_postfix_str(f"{e_kev_current_file:.2f} keV", refresh=False)
+
         except Exception as e:
-            print(f"ERROR processing {e_kev_current_file:.2f} keV: {e}")
+            stats["errors"] += 1
+            tqdm.write(f"ERROR {selection_label} {e_kev_current_file:.2f} keV: {e}")
+            progress.set_postfix_str(f"{e_kev_current_file:.2f} keV", refresh=False)
+    progress.close()
 
     if pdf:
         pdf.close()
@@ -1211,7 +1313,11 @@ def process_selection(campaign_root, campaign_name, du_specifier, working_dir, p
     else:
         print("No valid data processed. Skipping summary.")
 
-    print(f"--- Processing complete for {selection_label} ---")
+    print(
+        f"--- Processing complete for {selection_label}: "
+        f"cached={stats['cached']}, computed={stats['computed']}, "
+        f"skipped={stats['skipped']}, errors={stats['errors']} ---"
+    )
     return True
 
 
@@ -1219,15 +1325,17 @@ def parse_args():
     """Parse command-line options for simulation processing."""
     parser = argparse.ArgumentParser(description="Process IXPE simulation FITS files.")
     parser.add_argument(
-        "--root-dir",
-        default=str(DEFAULT_ROOT_DIR),
-        help="Directory containing either DU subfolders or campaign subfolders with DU subfolders.",
+        "datasets",
+        nargs="*",
+        help=(
+            "Simulation dataset folders under the root that contain DU folders, "
+            "for example: 2022_sim 2024p5_sim. Default: all discovered datasets."
+        ),
     )
     parser.add_argument(
-        "--campaign",
-        nargs="+",
-        default=["all"],
-        help="Campaigns to process, e.g. 2022_sim 2024p5_sim. Default: all discovered campaigns.",
+        "--root-dir",
+        default=str(DEFAULT_ROOT_DIR),
+        help="Directory containing either DU folders or dataset folders with DU folders.",
     )
     parser.add_argument(
         "--du",
@@ -1256,9 +1364,9 @@ def parse_args():
         help="Only write summary outputs.",
     )
     parser.add_argument(
-        "--list-only",
+        "--dry-run",
         action="store_true",
-        help="Only report discovered campaigns/files without processing.",
+        help="Only report discovered datasets/files without processing.",
     )
     return parser.parse_args()
 
@@ -1271,12 +1379,13 @@ def main():
     working_dir = Path(args.working_dir).expanduser()
     plot_output_dir = Path(args.plot_output_dir).expanduser()
 
-    campaign_dirs = discover_campaign_dirs(root_dir)
-    selected_campaigns = select_items(args.campaign, campaign_dirs.keys(), 'campaign')
+    dataset_dirs = discover_dataset_dirs(root_dir)
+    dataset_selection = args.datasets if args.datasets else 'all'
+    selected_datasets = select_items(dataset_selection, dataset_dirs.keys(), 'dataset')
 
     print(f"Input root: {root_dir}")
-    print(f"Discovered campaigns: {', '.join(sorted(campaign_dirs))}")
-    print(f"Selected campaigns: {', '.join(selected_campaigns)}")
+    print(f"Discovered datasets: {', '.join(sorted(dataset_dirs))}")
+    print(f"Selected datasets: {', '.join(selected_datasets)}")
     if normalize_specifier(args.du) == 'all':
         print("Selected DUs: all")
     else:
@@ -1284,13 +1393,13 @@ def main():
     print(f"Working directory: {working_dir}")
     print(f"Plot output directory: {plot_output_dir}")
 
-    for campaign_name in selected_campaigns:
-        selection_label, _, fits_files = list_sim_fits(
-            campaign_dirs[campaign_name], du_specifier=args.du, campaign_name=campaign_name
+    for dataset_name in selected_datasets:
+        selection_label, fits_files = list_sim_fits(
+            dataset_dirs[dataset_name], du_specifier=args.du, dataset_name=dataset_name
         )
         describe_selection(selection_label, fits_files)
 
-    if args.list_only:
+    if args.dry_run:
         return 0
 
     try:
@@ -1306,10 +1415,10 @@ def main():
         print(f"Warning: Could not create plot directory {plot_output_dir}: {e}")
 
     processed_any = False
-    for campaign_name in selected_campaigns:
+    for dataset_name in selected_datasets:
         processed = process_selection(
-            campaign_dirs[campaign_name],
-            campaign_name,
+            dataset_dirs[dataset_name],
+            dataset_name,
             args.du,
             working_dir,
             plot_output_dir,
