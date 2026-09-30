@@ -758,6 +758,54 @@ def fit_mu_alpha(d, pi_min, pi_max, nalpha, title, bgflag=False, make_plots=True
 # ---------- Summary Figures ---------- #
 import matplotlib.patheffects as pe  # Explicit import for text effects used in stackplot labels
 
+
+TAIL_PI_SUBBINS = 3
+
+
+def fit_tail_pi_alpha_grid(pi, alpha, phi, pi_min, pi_max, nalpha=10, n_pi_bins=TAIL_PI_SUBBINS, min_events=100):
+    """Fit tail-PI modulation in a compact PI-bin by alpha-bin grid."""
+    alpha_edges = np.linspace(0.0, 1.0, nalpha + 1)
+    alpha_centers = (alpha_edges[:-1] + alpha_edges[1:]) / 2
+    pi_edges = np.linspace(pi_min, pi_max, n_pi_bins + 1)
+    pi_centers = (pi_edges[:-1] + pi_edges[1:]) / 2
+
+    mu = np.full((n_pi_bins, nalpha), np.nan)
+    mu_err = np.full((n_pi_bins, nalpha), np.nan)
+    counts = np.zeros((n_pi_bins, nalpha), dtype=int)
+
+    if len(phi) == 0:
+        return pi_edges, pi_centers, alpha_centers, mu, mu_err, counts
+
+    evtq = np.cos(2 * phi)
+    evtu = np.sin(2 * phi)
+    _, _, qu, _, _, _, _, _, _, _ = likelihood(evtq, evtu)
+    if not np.all(np.isfinite(qu)):
+        return pi_edges, pi_centers, alpha_centers, mu, mu_err, counts
+
+    phase = (phi - 0.5 * np.arctan2(qu[1], qu[0])) % np.pi
+    if not np.all(np.isfinite(phase)):
+        return pi_edges, pi_centers, alpha_centers, mu, mu_err, counts
+
+    for j in range(n_pi_bins):
+        pi_sel = (pi >= pi_edges[j]) & (pi < pi_edges[j + 1])
+        if j == n_pi_bins - 1:
+            pi_sel = (pi >= pi_edges[j]) & (pi <= pi_edges[j + 1])
+        for i in range(nalpha):
+            sel = pi_sel & (alpha >= alpha_edges[i]) & (alpha < alpha_edges[i + 1])
+            counts[j, i] = int(np.sum(sel))
+            if counts[j, i] < min_events:
+                continue
+
+            ci = np.cos(2 * phase[sel])
+            denom0 = np.sum(ci * ci)
+            p0 = np.array([np.sum(ci) / denom0]) if denom0 > 0 else np.array([0.0])
+            mu[j, i] = minimizer(safe_polar_likelihood_1d, p0, args=(ci,), tol=1e-6)[0]
+            with np.errstate(divide='ignore', invalid='ignore'):
+                denom = np.sum(ci * ci / ((1 + mu[j, i] * ci) ** 2))
+            mu_err[j, i] = np.sqrt(1 / denom) if denom > 0 else np.nan
+
+    return pi_edges, pi_centers, alpha_centers, mu, mu_err, counts
+
 def peak_with_erf_tail(E, A_peak, E_break, alpha1, alpha2, C_tail, E_trans, W_trans):
     """
     A broken power-law peak that smoothly transitions to a flat, constant tail.
@@ -908,12 +956,11 @@ def generate_summary_sim_plots(energies_list, peak_results_list, low_results_lis
             plt.tight_layout(); pdf.savefig(fig4b)
         plt.close(fig4b)
 
-        
         # Helper variables
         n_alpha_bins = len(peak_results[0]["alpha_bins"])
         alpha_bin_centers = peak_results[0]["alpha_bins"]
         d_alpha = 1.0 / n_alpha_bins
-        
+
         labels = [fr"${center-d_alpha/2.0:.2f} \leq \alpha < {center+d_alpha/2.0:.2f}$" for center in alpha_bin_centers]
         colors = plt.cm.viridis(np.linspace(0, 1, n_alpha_bins))
 
@@ -1104,8 +1151,352 @@ def generate_summary_sim_plots(energies_list, peak_results_list, low_results_lis
 
     print(f"Summary plots saved to '{filename}'.")
 
+
+def generate_tail_pi_subbin_mu_pdf(energies_list, low_results_list, du_label, filename):
+    """Create a PDF showing Tail PI mu(E), counts, and compact heatmap summaries."""
+    valid_indices = [
+        i for i, (res, energy) in enumerate(zip(low_results_list, energies_list))
+        if (
+            res is not None and
+            np.isfinite(energy) and
+            "tail_pi_mu_grid" in res and
+            "tail_pi_mu_err_grid" in res and
+            "tail_pi_nevt_grid" in res and
+            "tail_pi_edges" in res and
+            "tail_pi_centers" in res
+        )
+    ]
+    if not valid_indices:
+        print("Tail PI sub-bin PDF skipped: no cached low-PI sub-bin grids found.")
+        return
+
+    energies = np.array([energies_list[i] for i in valid_indices], dtype=float)
+    low_results = [low_results_list[i] for i in valid_indices]
+    order = np.argsort(energies)
+    energies = energies[order]
+    low_results = [low_results[i] for i in order]
+    first = low_results[0]
+    alpha_bin_centers = np.asarray(first.get("tail_pi_alpha_bins", first["alpha_bins"]), dtype=float)
+    n_tail_pi_bins = len(np.asarray(first["tail_pi_centers"], dtype=float))
+    n_alpha_bins = len(alpha_bin_centers)
+    d_alpha = 1.0 / n_alpha_bins
+    min_events = int(first.get("tail_pi_min_events", 100))
+    alpha_edges = np.linspace(0.0, 1.0, n_alpha_bins + 1)
+    energy_edges = centers_to_edges(energies)
+
+    mu_cube = np.full((len(low_results), n_tail_pi_bins, n_alpha_bins), np.nan)
+    err_cube = np.full_like(mu_cube, np.nan)
+    count_cube = np.zeros((len(low_results), n_tail_pi_bins, n_alpha_bins), dtype=float)
+    full_count_grid = np.zeros((len(low_results), n_alpha_bins), dtype=float)
+
+    for energy_idx, res in enumerate(low_results):
+        mu_grid = np.asarray(res.get("tail_pi_mu_grid", []), dtype=float)
+        err_grid = np.asarray(res.get("tail_pi_mu_err_grid", []), dtype=float)
+        count_grid = np.asarray(res.get("tail_pi_nevt_grid", []), dtype=float)
+        if mu_grid.shape == (n_tail_pi_bins, n_alpha_bins):
+            mu_cube[energy_idx] = mu_grid
+        if err_grid.shape == (n_tail_pi_bins, n_alpha_bins):
+            err_cube[energy_idx] = err_grid
+        if count_grid.shape == (n_tail_pi_bins, n_alpha_bins):
+            count_cube[energy_idx] = count_grid
+        nevt_bins = np.asarray(res.get("nevt_bins", []), dtype=float)
+        if nevt_bins.shape == (n_alpha_bins,):
+            full_count_grid[energy_idx] = nevt_bins
+
+    print(f"Generating Tail PI sub-bin modulation PDF in '{filename}'...")
+
+    with PdfPages(filename) as pdf:
+        base_colors = ["tab:blue", "tab:orange", "tab:green", "tab:red", "tab:purple", "tab:brown"]
+        colors = base_colors[:n_tail_pi_bins]
+        markers = ["o", "s", "^", "D", "v", "P"][:n_tail_pi_bins]
+        unique_energies = np.unique(energies[np.isfinite(energies)])
+        if len(unique_energies) > 1:
+            energy_step = np.nanmedian(np.diff(unique_energies))
+        else:
+            energy_step = 0.1
+        offsets = (np.arange(n_tail_pi_bins) - (n_tail_pi_bins - 1) / 2.0) * 0.10 * energy_step
+
+        for alpha_idx in range(n_alpha_bins):
+            alpha_low = alpha_bin_centers[alpha_idx] - d_alpha / 2.0
+            alpha_high = alpha_bin_centers[alpha_idx] + d_alpha / 2.0
+            fig, (ax, ax_counts) = plt.subplots(
+                2,
+                1,
+                figsize=(11, 8.4),
+                sharex=True,
+                gridspec_kw={"height_ratios": [3.2, 1.0], "hspace": 0.08},
+            )
+
+            for pi_idx in range(n_tail_pi_bins):
+                mu_vals = mu_cube[:, pi_idx, alpha_idx]
+                err_vals = err_cube[:, pi_idx, alpha_idx]
+                count_vals = count_cube[:, pi_idx, alpha_idx]
+                valid = (
+                    np.isfinite(mu_vals) &
+                    np.isfinite(err_vals) &
+                    (err_vals > 0) &
+                    (count_vals >= min_events)
+                )
+                label = tail_pi_bin_label(pi_idx, n_tail_pi_bins)
+                if np.any(valid):
+                    ax.errorbar(
+                        energies[valid] + offsets[pi_idx],
+                        mu_vals[valid],
+                        yerr=err_vals[valid],
+                        color=colors[pi_idx],
+                        fmt=markers[pi_idx],
+                        markersize=4.0,
+                        capsize=2.5,
+                        elinewidth=1.0,
+                        lw=1.0,
+                        alpha=0.9,
+                        label=label,
+                    )
+
+                count_valid = np.isfinite(count_vals) & (count_vals > 0)
+                if np.any(count_valid):
+                    ax_counts.plot(
+                        energies[count_valid] + offsets[pi_idx],
+                        count_vals[count_valid],
+                        color=colors[pi_idx],
+                        marker=markers[pi_idx],
+                        markersize=3.0,
+                        lw=0.9,
+                        alpha=0.8,
+                    )
+
+            full_mu_vals = np.array([
+                res["mu_bins"][alpha_idx]
+                if len(np.asarray(res.get("mu_bins", []))) == n_alpha_bins
+                else np.nan
+                for res in low_results
+            ], dtype=float)
+            full_err_vals = np.array([
+                res["mu_bins_err"][alpha_idx]
+                if len(np.asarray(res.get("mu_bins_err", []))) == n_alpha_bins
+                else np.nan
+                for res in low_results
+            ], dtype=float)
+            full_valid = np.isfinite(full_mu_vals) & np.isfinite(full_err_vals) & (full_err_vals > 0)
+            if np.any(full_valid):
+                ax.plot(
+                    energies[full_valid],
+                    full_mu_vals[full_valid],
+                    color="black",
+                    linestyle="-",
+                    lw=1.8,
+                    alpha=0.9,
+                    label="Full low PI: [1, peak_lo(E)]",
+                    zorder=10,
+                )
+
+            ax.set(
+                title=fr"Tail PI sub-bins: $\mu(E)$ for ${alpha_low:.2f} \leq \alpha < {alpha_high:.2f}$ ({du_label})",
+                ylabel=r"$\mu$",
+                ylim=(-0.15, 1.05),
+            )
+            ax_counts.axhline(min_events, color="0.35", linestyle="--", lw=0.9)
+            ax_counts.text(
+                0.995,
+                min_events,
+                f" N={min_events}",
+                transform=ax_counts.get_yaxis_transform(),
+                va="center",
+                ha="right",
+                fontsize=8,
+                color="0.25",
+                backgroundcolor="white",
+            )
+            ax_counts.set(
+                xlabel="Energy (keV)",
+                ylabel="Events",
+                yscale="log",
+            )
+            ax_counts.set_xlim(np.nanmin(energies) - 0.2, np.nanmax(energies) + 0.2)
+            ax.grid(True, linestyle=':', alpha=0.65)
+            ax_counts.grid(True, linestyle=':', alpha=0.55)
+            ax.legend(loc="upper left", fontsize=9, frameon=True)
+            fig.text(
+                0.5,
+                0.02,
+                f"Definition: for each true-energy point, low PI is PI=[1, peak_lo(E)]. "
+                f"Pk(E)=1 + k/{n_tail_pi_bins}*(peak_lo(E)-1). "
+                f"Mu points require N >= {min_events}; lower panel shows sub-bin event counts.",
+                ha="center",
+                fontsize=8.5,
+            )
+            fig.tight_layout(rect=[0, 0.05, 1, 1])
+            pdf.savefig(fig)
+            plt.close(fig)
+
+        ncols = min(2, n_tail_pi_bins)
+        nrows = int(np.ceil(n_tail_pi_bins / ncols))
+
+        fig_mu = plt.figure(figsize=(12.5, 3.6 * nrows + 1.2), constrained_layout=True)
+        gs_mu = fig_mu.add_gridspec(
+            nrows,
+            ncols + 1,
+            width_ratios=[1.0] * ncols + [0.045],
+            wspace=0.08,
+            hspace=0.22,
+        )
+        axes_mu = np.empty((nrows, ncols), dtype=object)
+        cax_mu = fig_mu.add_subplot(gs_mu[:, -1])
+        cmap_mu = plt.get_cmap("viridis").copy()
+        cmap_mu.set_bad("#d9d9d9")
+        mappable_mu = None
+        for pi_idx in range(nrows * ncols):
+            row = pi_idx // ncols
+            col = pi_idx % ncols
+            ax_hm = fig_mu.add_subplot(
+                gs_mu[row, col],
+                sharex=axes_mu[0, 0] if pi_idx else None,
+                sharey=axes_mu[0, 0] if pi_idx else None,
+            )
+            axes_mu[row, col] = ax_hm
+            if pi_idx >= n_tail_pi_bins:
+                ax_hm.axis("off")
+                continue
+            data = mu_cube[:, pi_idx, :].T
+            err = err_cube[:, pi_idx, :].T
+            counts = count_cube[:, pi_idx, :].T
+            mask = (~np.isfinite(data)) | (~np.isfinite(err)) | (err <= 0) | (counts < min_events)
+            data_masked = np.ma.masked_where(mask, data)
+            mappable_mu = ax_hm.pcolormesh(
+                energy_edges,
+                alpha_edges,
+                data_masked,
+                shading="auto",
+                cmap=cmap_mu,
+                vmin=0.0,
+                vmax=1.0,
+                linewidth=0,
+                edgecolors="none",
+                rasterized=True,
+            )
+            ax_hm.set_title(tail_pi_bin_label(pi_idx, n_tail_pi_bins), fontsize=10)
+            if col == 0:
+                ax_hm.set_ylabel(r"$\alpha$")
+            else:
+                ax_hm.tick_params(labelleft=False)
+            if row == nrows - 1:
+                ax_hm.set_xlabel("Energy (keV)")
+            else:
+                ax_hm.tick_params(labelbottom=False)
+            ax_hm.set_xlim(np.nanmin(energies), np.nanmax(energies))
+            ax_hm.set_ylim(0.0, 1.0)
+            ax_hm.grid(False)
+        fig_mu.suptitle(f"Tail PI sub-bin projected modulation heatmaps ({du_label})", fontsize=14)
+        if mappable_mu is not None:
+            fig_mu.colorbar(mappable_mu, cax=cax_mu, label=r"$\mu$")
+        else:
+            cax_mu.axis("off")
+        fig_mu.text(
+            0.5,
+            0.01,
+            f"Gray cells have no valid fit or N < {min_events}. Each panel uses the same full-low-PI phase convention as the line plots.",
+            ha="center",
+            fontsize=8.5,
+        )
+        pdf.savefig(fig_mu)
+        plt.close(fig_mu)
+
+        fig_frac = plt.figure(figsize=(12.5, 3.6 * nrows + 1.2), constrained_layout=True)
+        gs_frac = fig_frac.add_gridspec(
+            nrows,
+            ncols + 1,
+            width_ratios=[1.0] * ncols + [0.045],
+            wspace=0.08,
+            hspace=0.22,
+        )
+        axes_frac = np.empty((nrows, ncols), dtype=object)
+        cax_frac = fig_frac.add_subplot(gs_frac[:, -1])
+        cmap_frac = plt.get_cmap("Blues").copy()
+        cmap_frac.set_bad("#d9d9d9")
+        mappable_frac = None
+        with np.errstate(divide="ignore", invalid="ignore"):
+            fraction_cube = count_cube / full_count_grid[:, np.newaxis, :]
+        for pi_idx in range(nrows * ncols):
+            row = pi_idx // ncols
+            col = pi_idx % ncols
+            ax_hm = fig_frac.add_subplot(
+                gs_frac[row, col],
+                sharex=axes_frac[0, 0] if pi_idx else None,
+                sharey=axes_frac[0, 0] if pi_idx else None,
+            )
+            axes_frac[row, col] = ax_hm
+            if pi_idx >= n_tail_pi_bins:
+                ax_hm.axis("off")
+                continue
+            frac = fraction_cube[:, pi_idx, :].T
+            frac_masked = np.ma.masked_where(~np.isfinite(frac), frac)
+            mappable_frac = ax_hm.pcolormesh(
+                energy_edges,
+                alpha_edges,
+                frac_masked,
+                shading="auto",
+                cmap=cmap_frac,
+                vmin=0.0,
+                vmax=1.0,
+                linewidth=0,
+                edgecolors="none",
+                rasterized=True,
+            )
+            ax_hm.set_title(tail_pi_bin_label(pi_idx, n_tail_pi_bins), fontsize=10)
+            if col == 0:
+                ax_hm.set_ylabel(r"$\alpha$")
+            else:
+                ax_hm.tick_params(labelleft=False)
+            if row == nrows - 1:
+                ax_hm.set_xlabel("Energy (keV)")
+            else:
+                ax_hm.tick_params(labelbottom=False)
+            ax_hm.set_xlim(np.nanmin(energies), np.nanmax(energies))
+            ax_hm.set_ylim(0.0, 1.0)
+            ax_hm.grid(False)
+        fig_frac.suptitle(f"Tail PI sub-bin event fraction heatmaps ({du_label})", fontsize=14)
+        if mappable_frac is not None:
+            fig_frac.colorbar(mappable_frac, cax=cax_frac, label="Fraction of full low-PI events")
+        else:
+            cax_frac.axis("off")
+        fig_frac.text(
+            0.5,
+            0.01,
+            "Fraction is N(sub-bin) / N(full low PI) within the same energy and alpha bin.",
+            ha="center",
+            fontsize=8.5,
+        )
+        pdf.savefig(fig_frac)
+        plt.close(fig_frac)
+
+    print(f"Tail PI sub-bin modulation PDF saved to '{filename}'.")
+
+
 # %% [code cell 6]
-def summarize_tail_alpha(outputs_low, pi_low, alpha_low, non_lo, non_hi, n_tail_pi_bins=4):
+
+def tail_pi_bin_label(pi_idx, n_tail_pi_bins):
+    """Human-readable label for a fractional low-PI sub-bin."""
+    if pi_idx == 0:
+        return "PI [1, P1(E)]"
+    if pi_idx == n_tail_pi_bins - 1:
+        return f"PI [P{pi_idx}(E), peak_lo(E)]"
+    return f"PI [P{pi_idx}(E), P{pi_idx + 1}(E)]"
+
+
+def centers_to_edges(centers):
+    """Convert sorted bin centers to plot edges for pcolormesh."""
+    centers = np.asarray(centers, dtype=float)
+    if centers.size == 0:
+        return np.array([])
+    if centers.size == 1:
+        return np.array([centers[0] - 0.05, centers[0] + 0.05])
+    mids = 0.5 * (centers[:-1] + centers[1:])
+    first = centers[0] - (mids[0] - centers[0])
+    last = centers[-1] + (centers[-1] - mids[-1])
+    return np.concatenate([[first], mids, [last]])
+
+
+def summarize_tail_alpha(outputs_low, pi_low, alpha_low, non_lo, non_hi, n_tail_pi_bins=TAIL_PI_SUBBINS):
     """Add tail-PI alpha summaries used by downstream plots."""
     low_pi_centers, low_pi_alpha_mean, low_pi_counts = summarize_alpha_vs_pi_bins(
         pi_low, alpha_low, non_lo, non_hi, n_bins=n_tail_pi_bins
@@ -1135,6 +1526,30 @@ def summarize_tail_alpha(outputs_low, pi_low, alpha_low, non_lo, non_hi, n_tail_
     outputs_low["alpha_pi_tail_median"] = tail_median
     outputs_low["alpha_pi_tail_q1"] = tail_q1
     outputs_low["alpha_pi_tail_q3"] = tail_q3
+
+
+def summarize_tail_pi_modulation(outputs_low, pi_low, alpha_low, phi_low, non_lo, non_hi,
+                                 nalpha=10, n_tail_pi_bins=TAIL_PI_SUBBINS):
+    """Add low-PI sub-bin modulation grids used by the Tail PI detail PDF."""
+    min_events = 100
+    pi_edges, pi_centers, alpha_centers, mu_grid, mu_err_grid, nevt_grid = fit_tail_pi_alpha_grid(
+        pi_low,
+        alpha_low,
+        phi_low,
+        non_lo,
+        non_hi,
+        nalpha=nalpha,
+        n_pi_bins=n_tail_pi_bins,
+        min_events=min_events,
+    )
+    outputs_low["tail_pi_edges"] = pi_edges
+    outputs_low["tail_pi_centers"] = pi_centers
+    outputs_low["tail_pi_alpha_bins"] = alpha_centers
+    outputs_low["tail_pi_mu_grid"] = mu_grid
+    outputs_low["tail_pi_mu_err_grid"] = mu_err_grid
+    outputs_low["tail_pi_nevt_grid"] = nevt_grid
+    outputs_low["tail_pi_min_events"] = min_events
+    outputs_low["tail_pi_n_subbins"] = n_tail_pi_bins
 
 
 def describe_selection(selection_label, fits_files):
@@ -1208,6 +1623,41 @@ def process_selection(dataset_root, dataset_name, du_specifier, working_dir, plo
                 with np.load(cache_path_low, allow_pickle=True) as data:
                     outputs_low = {key: data[key].item() if data[key].ndim == 0 else data[key] for key in data}
 
+                tail_pi_required_keys = {
+                    "tail_pi_mu_grid",
+                    "tail_pi_mu_err_grid",
+                    "tail_pi_nevt_grid",
+                    "tail_pi_edges",
+                    "tail_pi_centers",
+                }
+                cached_tail_pi_bins = len(np.asarray(outputs_low.get("tail_pi_centers", [])))
+                cached_tail_pi_version = int(outputs_low.get("tail_pi_n_subbins", cached_tail_pi_bins))
+                tail_pi_cache_stale = (
+                    not tail_pi_required_keys.issubset(outputs_low) or
+                    cached_tail_pi_bins != TAIL_PI_SUBBINS or
+                    cached_tail_pi_version != TAIL_PI_SUBBINS
+                )
+                if tail_pi_cache_stale:
+                    current_files = files_by_energy[e_kev_current_file]
+                    d = get_combined_data(
+                        current_files,
+                        log=lambda msg, e=e_kev_current_file: tqdm.write(f"{selection_label} {e:.2f} keV: {msg}")
+                    )
+                    if d is not None:
+                        pi_full, _, _, _ = extract_common_data(d, 1, 374, bgflag=False)
+                        if len(pi_full) > 0:
+                            peak_lo, _ = find_pi_peak_band(pi_full, bin_width=1, min_prominence=0.1)
+                            non_lo, non_hi = 1, peak_lo
+                            pi_low, _, alpha_low, phi_low = extract_common_data(d, non_lo, non_hi, bgflag=False)
+                            if tail_pi_cache_stale or "alpha_pi_low_centers" not in outputs_low:
+                                summarize_tail_alpha(outputs_low, pi_low, alpha_low, non_lo, non_hi)
+                            summarize_tail_pi_modulation(outputs_low, pi_low, alpha_low, phi_low, non_lo, non_hi)
+                            np.savez_compressed(cache_path_low, **outputs_low)
+                elif "tail_pi_min_events" not in outputs_low:
+                    outputs_low["tail_pi_min_events"] = 100
+                    outputs_low["tail_pi_n_subbins"] = TAIL_PI_SUBBINS
+                    np.savez_compressed(cache_path_low, **outputs_low)
+
                 all_energies_for_selection.append(e_kev_current_file)
                 all_peak_results_for_selection.append(outputs_peak)
                 all_low_results_for_selection.append(outputs_low)
@@ -1247,8 +1697,9 @@ def process_selection(dataset_root, dataset_name, du_specifier, working_dir, plo
                 d, non_lo, non_hi, nalpha=10, title=title_non, make_plots=generate_individual_plots
             )
 
-            pi_low, _, alpha_low, _ = extract_common_data(d, non_lo, non_hi, bgflag=False)
+            pi_low, _, alpha_low, phi_low = extract_common_data(d, non_lo, non_hi, bgflag=False)
             summarize_tail_alpha(outputs_low, pi_low, alpha_low, non_lo, non_hi)
+            summarize_tail_pi_modulation(outputs_low, pi_low, alpha_low, phi_low, non_lo, non_hi)
 
             all_energies_for_selection.append(e_kev_current_file)
             all_peak_results_for_selection.append(outputs_peak)
@@ -1307,6 +1758,13 @@ def process_selection(dataset_root, dataset_name, du_specifier, working_dir, plo
                 summary_tail_results,
                 selection_label,
                 filename=str(summary_filename),
+            )
+            tail_detail_filename = plot_output_dir / f"tail-pi-subbin-mu-vs-energy-{selection_label}.pdf"
+            generate_tail_pi_subbin_mu_pdf(
+                summary_energies,
+                summary_tail_results,
+                selection_label,
+                filename=str(tail_detail_filename),
             )
         else:
             print("No energies in 2–8 keV range. Skipping summary.")
