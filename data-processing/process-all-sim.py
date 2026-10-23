@@ -14,7 +14,8 @@ from scipy.signal import find_peaks
 from matplotlib.backends.backend_pdf import PdfPages
 from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 from collections import defaultdict
-from scipy.optimize import curve_fit
+from scipy.optimize import curve_fit, least_squares
+from scipy.interpolate import UnivariateSpline
 from scipy.special import erf
 import warnings
 from pathlib import Path
@@ -843,9 +844,123 @@ def compute_model(eplot, aa=-0.28, bb=0.2, cc=0.21, dd=1./24.):
         model[~np.isfinite(model)] = np.nan  # Set non-finite results (e.g. from negative bases) to NaN
     return model
 
-def generate_summary_sim_plots(energies_list, peak_results_list, low_results_list, du_label, filename="summary_plots_sim.pdf"):
+# ---------- mu(E) per alpha bin: one formula for every bin, and a spline per bin ---------- #
+MU_FIT_RANGE = (1.5, 8.0)  # 1.5-2 keV anchors the low edge of the 2-8 keV band, where lower-energy photons spill in
+
+
+def turn_on(E, e_on, w_on):
+    """Logistic low-energy turn-on, 0 -> 1 around e_on (width w_on)."""
+    return 1.0 / (1.0 + np.exp(-(E - e_on) / w_on))
+
+
+def lognormal_bump(E, e_pk, sigma):
+    """Unit-height bump centred on e_pk, with width sigma in ln(E)."""
+    return np.exp(-0.5 * (np.log(E / e_pk) / sigma) ** 2)
+
+
+# Per PI selection: does the bump energy move with alpha, and the slope's polynomial degree in alpha.
+# Peak PI: fixed shape, curved slope (12 params). Tail PI: moving bump, constant slope (11 params);
+# a curved slope barely improves the tail fit.
+FORMULA_FORMS = {"peak": dict(moving_pk=False, s_degree=2), "low": dict(moving_pk=True, s_degree=0)}
+
+
+def alpha_formula_parts(x, alpha, form):
     """
-    Create a multipage PDF of summary plots for simulation data using only the Erf Tail model.
+    Shape and heights of mu(E, alpha) = T(E) [m + s (E - 6) + b B(E)] at the given alpha.
+
+    x = [E_on, w_on, E_pk, sigma, (dE_pk,) m0, m1, s0, (s1, s2,) b0, b1, b2], with
+    m = m0 + m1 a, s = s0 + s1 a + s2 a^2 (up to form["s_degree"]), b = b0 + b1 a + b2 a^2.
+    With form["moving_pk"] the bump energy shifts with alpha: E_pk + dE_pk (a - 0.5).
+    """
+    alpha = np.asarray(alpha, dtype=float)
+    e_on, w_on, e_pk, sigma = x[:4]
+    if form["moving_pk"]:
+        e_pk = np.maximum(e_pk + x[4] * (alpha - 0.5), 0.1)  # keep the bump energy positive for every alpha
+        x = np.concatenate([x[:4], x[5:]])
+    n_s = form["s_degree"] + 1
+    m = x[4] + x[5] * alpha
+    s = sum(x[6 + k] * alpha**k for k in range(n_s))
+    b = x[6 + n_s] + x[7 + n_s] * alpha + x[8 + n_s] * alpha**2
+    return e_on, w_on, e_pk, sigma, m, s, b
+
+
+def alpha_formula_mu(x, E, alpha, form):
+    """mu(E, alpha) from the one-formula model."""
+    e_on, w_on, e_pk, sigma, m, s, b = alpha_formula_parts(x, alpha, form)
+    return turn_on(E, e_on, w_on) * (m + s * (E - 6.0) + b * lognormal_bump(E, e_pk, sigma))
+
+
+def fit_alpha_formula(energies, alpha, mu, mu_err, form):
+    """Fit the formula to every (E, alpha) cell at once; a few bump-energy starts guard against local minima."""
+    energy_grid, alpha_grid = np.meshgrid(energies, alpha, indexing="ij")
+    ok = np.isfinite(mu) & np.isfinite(mu_err) & (mu_err > 0)
+    e_ok, a_ok, y_ok, err_ok = energy_grid[ok], alpha_grid[ok], mu[ok], mu_err[ok]
+
+    def resid(x):
+        return (y_ok - alpha_formula_mu(x, e_ok, a_ok, form)) / err_ok
+
+    moving = form["moving_pk"]
+    heights0 = [0.05, 0.7] + [0.0] * (form["s_degree"] + 1) + [0.1, 0.0, 0.0]
+    lower = [1.0, 0.05, 1.5, 0.05] + ([-6.0] if moving else []) + [-np.inf] * len(heights0)
+    upper = [3.5, 1.5, 7.0, 2.0] + ([6.0] if moving else []) + [np.inf] * len(heights0)
+    best = None
+    for e_pk0 in (2.7, 3.5, 4.5):
+        for d_pk0 in ((0.0, 2.0) if moving else (None,)):
+            x0 = [2.0, 0.3, e_pk0, 0.35] + ([d_pk0] if moving else []) + heights0
+            fit = least_squares(resid, x0, bounds=(lower, upper), x_scale="jac", max_nfev=20000)
+            if best is None or fit.cost < best.cost:
+                best = fit
+    r = resid(best.x)
+    return dict(x=best.x, cov=np.linalg.pinv(best.jac.T @ best.jac), form=form,
+                chi2_dof=np.sum(r**2) / (r.size - best.x.size), n_params=best.x.size)
+
+
+def alpha_formula_height(fit, alpha, which):
+    """m, s or b at the given alpha, with 1-sigma errors from the fit covariance."""
+    form = fit["form"]
+    n_s = form["s_degree"] + 1
+    offset = 5 if form["moving_pk"] else 4
+    local = {"m": [0, 1], "s": list(range(2, 2 + n_s)), "b": [2 + n_s, 3 + n_s, 4 + n_s]}[which]
+    cols = [offset + k for k in local]
+    powers = np.vstack([np.asarray(alpha, dtype=float) ** k for k in range(len(cols))])
+    cov = fit["cov"][np.ix_(cols, cols)]
+    return fit["x"][cols] @ powers, np.sqrt(np.einsum("ia,ij,ja->a", powers, cov, powers))
+
+
+# Spline smoothing, as a multiple of the number of points (chi2 target). Chosen by fitting one epoch and
+# scoring on the others: the Peak-PI wiggles at s = N recur in every epoch (real), the Tail-PI ones do not.
+SPLINE_SMOOTHING = {"peak": 1.0, "low": 2.0}
+
+
+def fit_mu_splines(energies, mu, mu_err, smoothing=1.0):
+    """Weighted cubic smoothing spline per alpha bin, smoothed until chi2 ~ smoothing x number of points."""
+    splines = []
+    for i in range(mu.shape[1]):
+        ok = np.isfinite(mu[:, i]) & np.isfinite(mu_err[:, i]) & (mu_err[:, i] > 0)
+        if ok.sum() < 6:
+            splines.append(None)
+            continue
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            spline = UnivariateSpline(energies[ok], mu[ok, i], w=1.0 / mu_err[ok, i], k=3, s=smoothing * ok.sum())
+        splines.append((spline, energies[ok].min(), energies[ok].max()))
+    return splines
+
+
+def spline_mu(entry, E):
+    """Evaluate one alpha bin's spline, held at its end values outside the bin's data range."""
+    spline, e_lo, e_hi = entry
+    return spline(np.clip(E, e_lo, e_hi))
+
+
+def generate_summary_sim_plots(energies_list, peak_results_list, low_results_list, du_label, filename="summary_plots_sim.pdf",
+                               fit_energies=None, fit_peak_results=None, fit_low_results=None):
+    """
+    Create a multipage PDF of summary plots for simulation data.
+
+    The per-alpha-bin mu(E) pages use one formula for every bin (Peak PI: 12 params; Tail PI: 11,
+    with the bump energy moving with alpha and a constant slope; see FORMULA_FORMS) and a smoothing spline per bin. The fits use
+    fit_energies / fit_*_results when given (process_selection passes MU_FIT_RANGE), else the plotted energies.
     """
     def result_is_valid(res):
         """Helper function to check if a result dictionary is valid (contains finite mu_noweight)."""
@@ -1027,14 +1142,27 @@ def generate_summary_sim_plots(energies_list, peak_results_list, low_results_lis
             fig5.tight_layout(rect=[0, 0, 0.8, 1])
             pdf.savefig(fig5); plt.close(fig5)
 
-        print("   -> Generating μ vs. Energy plots for each alpha bin...")
-        
-        erf_tail_params_log = []
-        erf_tail_params_log_low = []
-        
-        last_successful_ebreak_peak = None
-        last_successful_ebreak_low = None
-        
+        print("   -> Fitting μ(E) per alpha bin: one formula for every bin, and a spline per bin...")
+        if fit_energies is None:
+            fit_energies, fit_peak_results, fit_low_results = energies_list, peak_results_list, low_results_list
+        fit_keep = [
+            i for i, (p, l, e) in enumerate(zip(fit_peak_results, fit_low_results, fit_energies))
+            if result_is_valid(p) and result_is_valid(l) and np.isfinite(e)
+        ]
+        fit_keep = sorted(fit_keep, key=lambda i: fit_energies[i])
+        e_fit = np.array([fit_energies[i] for i in fit_keep], dtype=float)
+        bands = {}
+        for key, results in [("peak", fit_peak_results), ("low", fit_low_results)]:
+            mu_grid = np.array([results[i]["mu_bins"] for i in fit_keep], dtype=float)
+            err_grid = np.array([results[i]["mu_bins_err"] for i in fit_keep], dtype=float)
+            fit = fit_alpha_formula(e_fit, alpha_bin_centers, mu_grid, err_grid, FORMULA_FORMS[key])
+            bands[key] = dict(mu=mu_grid, err=err_grid, fit=fit,
+                              splines=fit_mu_splines(e_fit, mu_grid, err_grid, SPLINE_SMOOTHING[key]))
+            print(f"      {'Peak' if key == 'peak' else 'Tail'} PI formula: {fit['n_params']} params, "
+                  f"chi2/dof = {fit['chi2_dof']:.2f} ({e_fit.min():g}-{e_fit.max():g} keV)")
+
+        e_fit_plot = np.linspace(energies.min(), energies.max(), 300)
+        curve_styles = [("peak", "Peak PI", "deeppink", "-", 2), ("low", "Tail PI", "cornflowerblue", "--", 1.5)]
         for i in range(n_alpha_bins):
             alpha_low, alpha_high = alpha_bin_centers[i] - d_alpha/2.0, alpha_bin_centers[i] + d_alpha/2.0
             mu_peak_slice = np.array([res['mu_bins'][i] for res in peak_results])
@@ -1045,109 +1173,101 @@ def generate_summary_sim_plots(energies_list, peak_results_list, low_results_lis
             fig_bin, ax_bin = plt.subplots()
             ax_bin.errorbar(energies, mu_peak_slice, yerr=mu_err_peak_slice, c='deeppink', fmt='.', capsize=3, label="Peak PI")
             ax_bin.errorbar(energies, mu_low_slice, yerr=mu_err_low_slice, c='cornflowerblue', fmt='s', markersize=3, capsize=3, label="Tail PI")
-            
-            e_fit_plot = np.linspace(energies.min(), energies.max(), 200)
-            erf_tail_params_this_bin = [np.nan] * 7
-            erf_tail_params_this_bin_low = [np.nan] * 7
 
-            # Fit Peak PI data
-            mask_peak = np.isfinite(mu_peak_slice) & (mu_err_peak_slice > 0)
-            if np.sum(mask_peak) > 6:
-                x_peak, y_peak, yerr_peak = energies[mask_peak], mu_peak_slice[mask_peak], mu_err_peak_slice[mask_peak]
-                try:
-                    p0_erf = [2 * alpha_high, 2, 6, -2.0, 0.1, 6.0, 2.0]
-                    
-                    lower_bounds = [2 * alpha_high - 0.001, 1.5, 5, -np.inf, 0, 4, 0.1]
-                    upper_bounds = [2 * alpha_high + 0.001, 6, np.inf, 0, 1, 12, 10]
-                    
-                    if last_successful_ebreak_peak is not None:
-                        lower_bounds[1] = last_successful_ebreak_peak
-                        p0_erf[1] = last_successful_ebreak_peak
-                    
-                    bounds_erf = (lower_bounds, upper_bounds)
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", RuntimeWarning)
-                        popt_erf, _ = curve_fit(
-                            peak_with_erf_tail,
-                            x_peak,
-                            y_peak,
-                            p0=p0_erf,
-                            sigma=yerr_peak,
-                            maxfev=10000,
-                            bounds=bounds_erf,
-                        )
-                    
-                    ax_bin.plot(e_fit_plot, peak_with_erf_tail(e_fit_plot, *popt_erf), color='k', ls='-', lw=2)
-                    erf_tail_params_this_bin = popt_erf
-                    last_successful_ebreak_peak = popt_erf[1]
-                except (RuntimeError, ValueError):
-                    pass
-            
-            erf_tail_params_log.append(erf_tail_params_this_bin)
-
-            # Fit Low PI data
-            mask_low = np.isfinite(mu_low_slice) & (mu_err_low_slice > 0)
-            if np.sum(mask_low) > 4:
-                x_low, y_low, yerr_low = energies[mask_low], mu_low_slice[mask_low], mu_err_low_slice[mask_low]
-                try:
-                    p0_erf_low = [1, 3, 2.0, -2.0, 0.1, 6.0, 0.5]
-
-                    lower_bounds_low = [0, 2, 0, -np.inf, 0, 4, 0.1]
-                    upper_bounds_low = [2, 6, np.inf, 0, np.inf, 12, 1]
-                    
-                    if last_successful_ebreak_low is not None:
-                        lower_bounds_low[1] = last_successful_ebreak_low
-                        p0_erf_low[1] = last_successful_ebreak_low
-                    
-                    bounds_erf_low = (lower_bounds_low, upper_bounds_low)
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", RuntimeWarning)
-                        popt_erf_low, _ = curve_fit(
-                            peak_with_erf_tail,
-                            x_low,
-                            y_low,
-                            p0=p0_erf_low,
-                            sigma=yerr_low,
-                            maxfev=10000,
-                            bounds=bounds_erf_low,
-                        )
-                    
-                    ax_bin.plot(e_fit_plot, peak_with_erf_tail(e_fit_plot, *popt_erf_low), color='k', ls='--', lw=1.5)
-                    erf_tail_params_this_bin_low = popt_erf_low
-                    last_successful_ebreak_low = popt_erf_low[1]
-                except (RuntimeError, ValueError):
-                    pass
-            
-            erf_tail_params_log_low.append(erf_tail_params_this_bin_low)
+            # Spline: wide translucent band under the data, over the bin's data range only.
+            # Formula: black on top, solid where the bin has data, faint where it extrapolates.
+            for key, name, color, ls, lw in curve_styles:
+                band = bands[key]
+                has_data = np.isfinite(band["mu"][:, i]) & (band["err"][:, i] > 0)
+                if not has_data.any():
+                    continue
+                covered = (e_fit_plot >= e_fit[has_data].min()) & (e_fit_plot <= e_fit[has_data].max())
+                if band["splines"][i] is not None:
+                    ax_bin.plot(e_fit_plot[covered], spline_mu(band["splines"][i], e_fit_plot[covered]),
+                                color=color, lw=6, alpha=0.35, solid_capstyle='round', zorder=1, label=f"spline ({name})")
+                curve = alpha_formula_mu(band["fit"]["x"], e_fit_plot, alpha_bin_centers[i], band["fit"]["form"])
+                ax_bin.plot(e_fit_plot, curve, color='k', ls=ls, lw=lw, alpha=0.25, zorder=3)
+                ax_bin.plot(e_fit_plot[covered], curve[covered], color='k', ls=ls, lw=lw, zorder=3, label=f"formula ({name})")
 
             ax_bin.set(xlabel="Energy (keV)", ylabel=r"$\mu$", title=fr"Modulation vs. Energy for ${alpha_low:.2f} \leq \alpha < {alpha_high:.2f}$")
-            ax_bin.legend(); ax_bin.grid(True, linestyle='--', alpha=0.6); ax_bin.set_ylim(-0.15, 1.05)
+            ax_bin.legend(fontsize='small'); ax_bin.grid(True, linestyle='--', alpha=0.6); ax_bin.set_ylim(-0.15, 1.05)
             pdf.savefig(fig_bin); plt.close(fig_bin)
 
-        print("   -> Generating parameter vs. alpha plots...")
-        erf_param_names = ['Peak Amp (A_peak)', 'Break Energy (E_break)', 'Rise Index (α1)', 'Fall Index (α2)', 'Tail Height (C_tail)', 'Transition Energy (E_trans)', 'Transition Width (W_trans)']
-        
-        # Plot for Peak PI parameters
-        erf_params = np.array(erf_tail_params_log)
-        fig_erf, axes_erf = plt.subplots(4, 2, figsize=(12, 16), constrained_layout=True)
-        fig_erf.suptitle('Peak + Erf Tail Fit Parameters vs. α (Peak PI)', fontsize=16)
-        if len(erf_param_names) % 2 != 0: axes_erf.flat[-1].set_visible(False)
-        for idx, ax in enumerate(axes_erf.flat):
-            if idx < len(erf_param_names):
-                ax.plot(alpha_bin_centers, erf_params[:, idx], 'o-', color='deeppink')
-                ax.set(title=erf_param_names[idx], xlabel='α bin center', ylabel='Parameter Value'); ax.grid(True, ls=':')
-        pdf.savefig(fig_erf); plt.close(fig_erf)
+        print("   -> Generating formula parameter plots...")
+        alpha_fine = np.linspace(0.0, 1.0, 200)
+        e_shape = np.linspace(1.0, 8.0, 400)
+        check_energies = [2.5, 3.0, 4.0, 6.0, 8.0]
+        e_norm = plt.Normalize(vmin=2.0, vmax=8.0)
+        for key, name, color, _, _ in curve_styles:
+            fit = bands[key]["fit"]
+            moving_pk = fit["form"]["moving_pk"]
+            x, errors = fit["x"], np.sqrt(np.diag(fit["cov"]))
+            fig_par = plt.figure(figsize=(12, 15), constrained_layout=True)
+            grid = fig_par.add_gridspec(3, 2)
+            fig_par.suptitle(f"Formula for {name}:  μ(E, α) = T(E) · [ m(α) + s(α)·(E − 6 keV) + b(α)·B(E) ]\n"
+                             f"{fit['n_params']} parameters, χ²/dof = {fit['chi2_dof']:.2f}", fontsize=15)
 
-        # Plot for Low PI parameters
-        erf_params_low = np.array(erf_tail_params_log_low)
-        fig_erf_low, axes_erf_low = plt.subplots(4, 2, figsize=(12, 16), constrained_layout=True)
-        fig_erf_low.suptitle('Peak + Erf Tail Fit Parameters vs. α (Tail PI)', fontsize=16)
-        if len(erf_param_names) % 2 != 0: axes_erf_low.flat[-1].set_visible(False)
-        for idx, ax in enumerate(axes_erf_low.flat):
-            if idx < len(erf_param_names):
-                ax.plot(alpha_bin_centers, erf_params_low[:, idx], 'o-', color='cornflowerblue')
-                ax.set(title=erf_param_names[idx], xlabel='α bin center', ylabel='Parameter Value'); ax.grid(True, ls=':')
-        pdf.savefig(fig_erf_low); plt.close(fig_erf_low)
+            # The energy shape: turn-on T(E) and bump shape B(E), both between 0 and 1
+            ax = fig_par.add_subplot(grid[0, 0])
+            ax.plot(e_shape, turn_on(e_shape, x[0], x[1]), color='0.3', lw=2,
+                    label=f"turn-on T(E): halfway at E_on = {x[0]:.2f} ± {errors[0]:.2f} keV,\nwidth w_on = {x[1]:.2f} ± {errors[1]:.2f} keV")
+            if moving_pk:
+                for a_val, ls in [(0.05, ':'), (0.5, '-'), (0.95, '--')]:
+                    e_pk = max(x[2] + x[4] * (a_val - 0.5), 0.1)
+                    ax.plot(e_shape, lognormal_bump(e_shape, e_pk, x[3]), color=color, lw=2, ls=ls,
+                            label=f"bump shape B(E) at α = {a_val:.2f}: peak at {e_pk:.2f} keV")
+                ax.set_title(f"Energy shape: bump width σ = {x[3]:.2f};\nbump energy moves {x[4]:+.2f} keV per unit α")
+            else:
+                ax.plot(e_shape, lognormal_bump(e_shape, x[2], x[3]), color=color, lw=2,
+                        label=f"bump shape B(E): peak at E_pk = {x[2]:.2f} ± {errors[2]:.2f} keV,\nwidth σ = {x[3]:.2f} ± {errors[3]:.2f} (in ln E)")
+                ax.set_title("Energy shape: the same for every α bin")
+            ax.set(xlabel="Energy (keV)", ylabel="0 to 1", ylim=(0, 1.35))
+            ax.legend(fontsize='small', loc='upper right'); ax.grid(True, ls=':')
+
+            # The three heights, each a smooth function of alpha
+            height_panels = [(grid[0, 1], "m", "Plateau m(α): the level μ settles to (μ at 6 keV)", "m"),
+                             (grid[1, 0], "b", "Bump height b(α): extra μ at the bump peak", "b"),
+                             (grid[1, 1], "s", "Slope s(α): tilt of the plateau around 6 keV", "s (per keV)")]
+            for pos, which, title, ylabel in height_panels:
+                ax = fig_par.add_subplot(pos)
+                if which == "s" and fit["form"]["s_degree"] == 0:
+                    title = "Slope s: tilt of the plateau around 6 keV (one constant for every α)"
+                fine, fine_err = alpha_formula_height(fit, alpha_fine, which)
+                value, _ = alpha_formula_height(fit, alpha_bin_centers, which)
+                ax.fill_between(alpha_fine, fine - fine_err, fine + fine_err, color=color, alpha=0.2, lw=0, label="±1σ")
+                ax.plot(alpha_fine, fine, color=color, lw=2, label="formula")
+                ax.plot(alpha_bin_centers, value, 'o', color=color, label="value at each α bin")
+                if key == "low" and which == "b":
+                    span = max(value.max() - value.min(), 0.1)
+                    ax.set_ylim(value.min() - span, value.max() + span)
+                    if fine_err.max() > span:
+                        title += "\n(errors run off this axis: not determined for the tail)"
+                ax.axhline(0, color='0.5', lw=0.8)
+                ax.set(title=title, xlabel="α", ylabel=ylabel, xlim=(0, 1))
+                ax.legend(fontsize='small'); ax.grid(True, ls=':')
+
+            # Check: what the formula gives, mu against alpha at fixed energies, over the data
+            ax = fig_par.add_subplot(grid[2, :])
+            for e_val in check_energies:
+                c = plt.cm.rainbow_r(e_norm(e_val))
+                k = int(np.argmin(np.abs(e_fit - e_val)))
+                ok = np.isfinite(bands[key]["mu"][k]) & (bands[key]["err"][k] > 0)
+                curve = alpha_formula_mu(x, np.full_like(alpha_fine, e_fit[k]), alpha_fine, fit["form"])
+                ax.plot(alpha_fine, curve, color=c, lw=1, alpha=0.3)
+                if ok.any():
+                    inside = alpha_fine <= alpha_bin_centers[ok].max() + d_alpha / 2
+                    ax.plot(alpha_fine[inside], curve[inside], color=c, lw=2, label=f"{e_fit[k]:g} keV")
+                    ax.errorbar(alpha_bin_centers[ok], bands[key]["mu"][k, ok], yerr=bands[key]["err"][k, ok],
+                                fmt='o', color=c, capsize=3, ms=4)
+            ax.set(title="Check: μ against α at fixed energies (lines = formula, faint where there is no data; points = data)",
+                   xlabel="α", ylabel=r"$\mu$", xlim=(0, 1), ylim=(-0.15, 1.05))
+            ax.legend(title="Energy", fontsize='small'); ax.grid(True, ls=':')
+
+            if key == "low":
+                fig_par.text(0.5, -0.01, "Tail PI has few events below ~3 keV, so its turn-on and bump trade off: the μ(E) curves "
+                             "are well determined, but the individual shape parameters are not physically meaningful.",
+                             ha='center', fontsize=10, color='0.3')
+            pdf.savefig(fig_par, bbox_inches='tight'); plt.close(fig_par)
 
     print(f"Summary plots saved to '{filename}'.")
 
@@ -1752,12 +1872,16 @@ def process_selection(dataset_root, dataset_name, du_specifier, working_dir, plo
             summary_peak_results = [r for r, m in zip(all_peak_results_for_selection, summary_mask) if m]
             summary_tail_results = [r for r, m in zip(all_low_results_for_selection, summary_mask) if m]
             summary_filename = plot_output_dir / f"simulation-summary-plots-{selection_label}.pdf"
+            fit_mask = [(MU_FIT_RANGE[0] <= e <= MU_FIT_RANGE[1]) for e in all_energies_for_selection]
             generate_summary_sim_plots(
                 summary_energies,
                 summary_peak_results,
                 summary_tail_results,
                 selection_label,
                 filename=str(summary_filename),
+                fit_energies=[e for e, m in zip(all_energies_for_selection, fit_mask) if m],
+                fit_peak_results=[r for r, m in zip(all_peak_results_for_selection, fit_mask) if m],
+                fit_low_results=[r for r, m in zip(all_low_results_for_selection, fit_mask) if m],
             )
             tail_detail_filename = plot_output_dir / f"tail-pi-subbin-mu-vs-energy-{selection_label}.pdf"
             generate_tail_pi_subbin_mu_pdf(
