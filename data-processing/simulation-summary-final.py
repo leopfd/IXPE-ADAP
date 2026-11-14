@@ -57,7 +57,7 @@ plt.rcParams.update({
 # ---------- Cache loading and the pipeline's fit ---------- #
 def load_component(cache_dir, component):
     """Stack the cached per-energy fits for one PI selection into (energy, alpha) arrays."""
-    rows = []
+    rows, stale = [], 0
     for path in sorted(Path(cache_dir).glob(f"sim-*-{component}.npz")):
         match = re.match(r"sim-(\d{5})-", path.name)
         if not match:
@@ -66,8 +66,13 @@ def load_component(cache_dir, component):
             rows.append((int(match.group(1)) / 1000.0, float(data["mu_noweight"]),
                          np.asarray(data["alpha_bins"], dtype=float),
                          np.asarray(data["mu_bins"], dtype=float), np.asarray(data["mu_bins_err"], dtype=float)))
+            settings = data["cache_settings"].item() if "cache_settings" in data.files else None
+            stale += not process_all_sim.cache_settings_match({"cache_settings": settings})
     if not rows:
         raise FileNotFoundError(f"No '{component}' caches found in {cache_dir}")
+    if stale:
+        print(f"Warning: {stale} of {len(rows)} '{component}' caches in {cache_dir} were written with other "
+              "settings than the current process-all-sim.py (e.g. the old PHA gain); rerun it to refresh them.")
     rows.sort(key=lambda row: row[0])
     return (np.array([row[0] for row in rows]), np.array([row[1] for row in rows]), rows[0][2],
             np.vstack([row[3] for row in rows]), np.vstack([row[4] for row in rows]))
@@ -99,7 +104,10 @@ def fit_formulas(energies, alpha, grids):
 def fit_summary(key, fit, grids):
     """'Peak PI: 12 parameters, chi2/dof = 1.33 over 544 cells'."""
     n_cells = int(valid(*grids[key]).sum())
-    return f"{COMPONENTS[key]['name']}: {fit['n_params']} parameters, χ²/dof = {fit['chi2_dof']:.2f} over {n_cells} cells"
+    n_fixed = len(fit["form"].get("fixed", {}))
+    fixed = f" (+{n_fixed} fixed)" if n_fixed else ""
+    return (f"{COMPONENTS[key]['name']}: {fit['n_params']} parameters{fixed}, χ²/dof = {fit['chi2_dof']:.2f} "
+            f"over {n_cells} cells")
 
 
 # %% [code cell 3]
@@ -246,11 +254,13 @@ def page_parameters(label, grids, fits):
     for key, top, height in [("peak", 0.90, 0.33), ("low", 0.54, 0.31)]:
         fit = fits[key]
         errors = np.sqrt(np.diag(fit["cov"]))
-        rows = [[spec["name"], spec["meaning"], value_with_error(v, e)]
-                for spec, v, e in zip(parameter_specs(fit["form"]), fit["x"], errors)]
+        free = fit.get("free", np.ones(len(fit["x"]), dtype=bool))
+        rows = [[spec["name"], spec["meaning"], value_with_error(v, e) if f else f"{v:g} (fixed)".replace("-", "−")]
+                for spec, v, e, f in zip(parameter_specs(fit["form"]), fit["x"], errors, free)]
         fig.text(0.08, top, fit_summary(key, fit, grids), fontsize=10.5, weight="bold")
         draw_table(fig.add_axes([0.08, top - height - 0.01, 0.86, height]), rows)
-    fig.text(0.08, 0.215, "Errors are 1σ from the fit covariance, not rescaled by χ²/dof.", fontsize=8, color=INK_2)
+    fig.text(0.08, 0.215, "Errors are 1σ from the fit covariance, not rescaled by χ²/dof. Fixed parameters were held "
+             "at that value in the fit.", fontsize=8, color=INK_2)
     fig.text(0.08, 0.198, "Tail PI has few events below ~3 keV, so its turn-on and bump trade off: its μ(E) curves are well "
              "determined, but its shape parameters\nand bump heights are not individually meaningful.",
              fontsize=8, color=INK_2, va="top")
@@ -320,14 +330,15 @@ def page_parameter_effects(label, key, fit):
     form, x = fit["form"], np.asarray(fit["x"], dtype=float)
     color, name = COMPONENTS[key]["color"], COMPONENTS[key]["name"]
     specs = parameter_specs(form)
+    free = fit.get("free", np.ones(len(specs), dtype=bool))  # fixed parameters get no panel
     headings = row_headings(form)
-    rows = [row for row in headings if any(spec["row"] == row for spec in specs)]
+    rows = [row for row in headings if any(spec["row"] == row and free[j] for j, spec in enumerate(specs))]
     fig = plt.figure(figsize=(8.5, 11))
     grid = fig.add_gridspec(len(rows), 3, left=0.09, right=0.97, top=0.835, bottom=0.065, hspace=0.95, wspace=0.32)
 
     by_piece = {}  # piece: [(axes, curves)], so panels showing the same piece share a y range
     for r, row in enumerate(rows):
-        members = [(j, spec) for j, spec in enumerate(specs) if spec["row"] == row]
+        members = [(j, spec) for j, spec in enumerate(specs) if spec["row"] == row and free[j]]
         for c, (j, spec) in enumerate(members):
             ax = fig.add_subplot(grid[r, c])
             xs, x_label, y_label = PIECE_AXES[spec["piece"]]

@@ -3,6 +3,7 @@
 
 # %% [code cell 1]
 import argparse
+import json
 import os, re
 import numpy as np
 import matplotlib as mpl
@@ -50,6 +51,11 @@ mpl.rcParams['figure.max_open_warning'] = 0
 DEFAULT_ROOT_DIR = Path(os.path.expanduser("~/Library/CloudStorage/Box-Box/IXPE_rmfs/sim_data_mit"))
 DEFAULT_WORKING_DIR = Path(os.path.expanduser("~/Documents/IXPE"))
 DEFAULT_PLOT_OUTPUT_DIR = Path(os.path.expanduser("~/MIT Dropbox/Leonardo Drake/IXPE"))
+
+# PHA -> energy. GAIN_ADC_PER_KEV is Herman Marshall's IDL value: it puts the simulated photopeaks within 2% of
+# the official IXPE response (RMF) over 2-8 keV, so PI channels line up with the RMF's 40 eV channels.
+GAIN_ADC_PER_KEV = 3276.8  # ADC counts per keV
+PI_CHANNEL_KEV = 0.04  # keV per PI channel
 
 
 def normalize_specifier(specifier):
@@ -215,11 +221,11 @@ def extract_common_data(d, pi_min, pi_max, bgflag=False):
     """
     # 1) Raw PHA counts (0–32768)
     pha = d['PHA'].astype(float)  # Extract PHA (Pulse Height Amplitude) column
-    pha2pi = 1.0 / (3000 * 0.04)  # 3000 ADC counts keV^-1, 40eV bins
+    pha2pi = 1.0 / (GAIN_ADC_PER_KEV * PI_CHANNEL_KEV)  # PHA -> 40 eV PI channels
 
     # 2) Compute PI channels (0–250) and energy keV (0–10)
     pi_raw  = pha * pha2pi  # Convert PHA to PI channels
-    nrg_raw = pha / 3000  # 3000 ADC counts keV^-1: https://doi.org/10.1016/j.astropartphys.2021.102628
+    nrg_raw = pha / GAIN_ADC_PER_KEV  # energy in keV
 
     # 3) Mask on the full PI range
     ok = (pi_raw > pi_min) & (pi_raw <= pi_max)  # Create boolean mask for events within PI range
@@ -640,10 +646,11 @@ def likelihood(evtq, evtu):
     # Return initial Q,U (qu0), their errors (qe0=qu_err_init),
     return qu0, qu_err_init, qu, qu_err_fit, poln, np.nan, evpa, np.nan, np.nan, mdp
 
-def fit_mu_alpha(d, pi_min, pi_max, nalpha, title, bgflag=False, make_plots=True):
+def fit_mu_alpha(d, pi_min, pi_max, nalpha, title, bgflag=False, make_plots=True, ref_angle=None):
     """
     IDL-style fit_mu_alpha for SIM data, full-PI.
-    Fits modulation factor mu in bins of alpha.
+    Fits modulation factor mu in bins of alpha, measured along the polarization angle ref_angle (radians)
+    if given, else along this selection's own fitted angle. The Tail PI fit passes the photopeak's angle.
 
     Returns: (outputs_dict, list_of_figures)
     """
@@ -664,7 +671,7 @@ def fit_mu_alpha(d, pi_min, pi_max, nalpha, title, bgflag=False, make_plots=True
             "mu_noweight": np.nan, "mu_noweight_err": np.nan,
             "alpha_bins": (np.arange(nalpha)+0.5)*(1.0/float(nalpha)),
             "mu_bins": np.full(nalpha, np.nan), "mu_bins_err": np.full(nalpha, np.nan),
-            "nevt_bins": np.zeros(nalpha, int)
+            "nevt_bins": np.zeros(nalpha, int), "phase_angle": np.nan, "own_angle": np.nan
         }
         if make_plots:
             # Create an empty placeholder plot for phi distribution
@@ -697,7 +704,9 @@ def fit_mu_alpha(d, pi_min, pi_max, nalpha, title, bgflag=False, make_plots=True
         figs.append(phi_fig)
 
     # Handle qu being all NaNs (e.g., if likelihood fit failed or no data)
-    phase = (phi - 0.5*np.arctan2(qu[1], qu[0])) % np.pi if not np.all(np.isnan(qu)) else np.full_like(phi, np.nan)
+    own_angle = 0.5*np.arctan2(qu[1], qu[0]) if not np.all(np.isnan(qu)) else np.nan  # this selection's own angle
+    phase_angle = own_angle if ref_angle is None else float(ref_angle)  # the angle mu is measured along
+    phase = (phi - phase_angle) % np.pi if np.isfinite(phase_angle) else np.full_like(phi, np.nan)
     dalpha = 1.0/float(nalpha)  # Width of each alpha bin
     alpha_centers = (np.arange(nalpha)+0.5)*dalpha  # Center of each alpha bin
 
@@ -751,7 +760,9 @@ def fit_mu_alpha(d, pi_min, pi_max, nalpha, title, bgflag=False, make_plots=True
         "alpha_bins": alpha_centers,  # Centers of alpha bins
         "mu_bins": mu_bins,  # Fitted mu in each alpha bin
         "mu_bins_err": mu_err,  # Error of mu in each alpha bin
-        "nevt_bins": nevt  # Number of events in each alpha bin
+        "nevt_bins": nevt,  # Number of events in each alpha bin
+        "phase_angle": phase_angle,  # Polarization angle mu was measured along (radians)
+        "own_angle": own_angle  # This selection's own fitted angle (radians)
     }
     return outputs, figs  # Return results dictionary and list of figures
 
@@ -763,8 +774,9 @@ import matplotlib.patheffects as pe  # Explicit import for text effects used in 
 TAIL_PI_SUBBINS = 3
 
 
-def fit_tail_pi_alpha_grid(pi, alpha, phi, pi_min, pi_max, nalpha=10, n_pi_bins=TAIL_PI_SUBBINS, min_events=100):
-    """Fit tail-PI modulation in a compact PI-bin by alpha-bin grid."""
+def fit_tail_pi_alpha_grid(pi, alpha, phi, pi_min, pi_max, nalpha=10, n_pi_bins=TAIL_PI_SUBBINS, min_events=100,
+                           ref_angle=None):
+    """Fit tail-PI modulation in a compact PI-bin by alpha-bin grid, along ref_angle (radians) if given."""
     alpha_edges = np.linspace(0.0, 1.0, nalpha + 1)
     alpha_centers = (alpha_edges[:-1] + alpha_edges[1:]) / 2
     pi_edges = np.linspace(pi_min, pi_max, n_pi_bins + 1)
@@ -777,13 +789,15 @@ def fit_tail_pi_alpha_grid(pi, alpha, phi, pi_min, pi_max, nalpha=10, n_pi_bins=
     if len(phi) == 0:
         return pi_edges, pi_centers, alpha_centers, mu, mu_err, counts
 
-    evtq = np.cos(2 * phi)
-    evtu = np.sin(2 * phi)
-    _, _, qu, _, _, _, _, _, _, _ = likelihood(evtq, evtu)
-    if not np.all(np.isfinite(qu)):
-        return pi_edges, pi_centers, alpha_centers, mu, mu_err, counts
+    if ref_angle is None:
+        evtq = np.cos(2 * phi)
+        evtu = np.sin(2 * phi)
+        _, _, qu, _, _, _, _, _, _, _ = likelihood(evtq, evtu)
+        if not np.all(np.isfinite(qu)):
+            return pi_edges, pi_centers, alpha_centers, mu, mu_err, counts
+        ref_angle = 0.5 * np.arctan2(qu[1], qu[0])
 
-    phase = (phi - 0.5 * np.arctan2(qu[1], qu[0])) % np.pi
+    phase = (phi - ref_angle) % np.pi
     if not np.all(np.isfinite(phase)):
         return pi_edges, pi_centers, alpha_centers, mu, mu_err, counts
 
@@ -858,10 +872,27 @@ def lognormal_bump(E, e_pk, sigma):
     return np.exp(-0.5 * (np.log(E / e_pk) / sigma) ** 2)
 
 
-# Per PI selection: does the bump energy move with alpha, and the slope's polynomial degree in alpha.
-# Peak PI: fixed shape, curved slope (12 params). Tail PI: moving bump, constant slope (11 params);
-# a curved slope barely improves the tail fit.
-FORMULA_FORMS = {"peak": dict(moving_pk=False, s_degree=2), "low": dict(moving_pk=True, s_degree=0)}
+# Per PI selection: does the bump energy move with alpha, the slope's polynomial degree in alpha, the upper limit
+# on the turn-on energy, and parameters held fixed (by name, see alpha_formula_names).
+# Peak PI: fixed shape, curved slope (12 params). Tail PI: moving bump with its width fixed at 0.35, no slope and
+# no constant plateau term (8 params): fixing those three leaves the fit quality unchanged and lowers BIC in
+# every epoch. The tail's turn-on was stuck at the old 3.5 keV limit, so it may go up to 5 keV.
+FORMULA_FORMS = {
+    "peak": dict(moving_pk=False, s_degree=2, e_on_max=3.5, fixed={}),
+    "low": dict(moving_pk=True, s_degree=0, e_on_max=5.0, fixed={"sigma": 0.35, "m0": 0.0, "s0": 0.0}),
+}
+
+
+def alpha_formula_names(form):
+    """Parameter names in the order of x (see alpha_formula_parts)."""
+    return (["E_on", "w_on", "E_pk", "sigma"] + (["dE_pk"] if form["moving_pk"] else []) + ["m0", "m1"]
+            + [f"s{k}" for k in range(form["s_degree"] + 1)] + ["b0", "b1", "b2"])
+
+
+def formula_fixed_note(form):
+    """'' or ' (fixed: sigma = 0.35, m0 = 0, s0 = 0)', for titles and printouts."""
+    fixed = form.get("fixed", {})
+    return " (fixed: " + ", ".join(f"{name} = {value:g}" for name, value in fixed.items()) + ")" if fixed else ""
 
 
 def alpha_formula_parts(x, alpha, form):
@@ -884,35 +915,55 @@ def alpha_formula_parts(x, alpha, form):
     return e_on, w_on, e_pk, sigma, m, s, b
 
 
-def alpha_formula_mu(x, E, alpha, form):
-    """mu(E, alpha) from the one-formula model."""
+def alpha_formula_mu(x, E, alpha, form, clip=True):
+    """mu(E, alpha) from the one-formula model, clipped to the physical range [0, 1] (clip=False while fitting)."""
     e_on, w_on, e_pk, sigma, m, s, b = alpha_formula_parts(x, alpha, form)
-    return turn_on(E, e_on, w_on) * (m + s * (E - 6.0) + b * lognormal_bump(E, e_pk, sigma))
+    mu = turn_on(E, e_on, w_on) * (m + s * (E - 6.0) + b * lognormal_bump(E, e_pk, sigma))
+    return np.clip(mu, 0.0, 1.0) if clip else mu
 
 
 def fit_alpha_formula(energies, alpha, mu, mu_err, form):
-    """Fit the formula to every (E, alpha) cell at once; a few bump-energy starts guard against local minima."""
+    """Fit the formula to every (E, alpha) cell at once; a few bump-energy starts guard against local minima.
+
+    Parameters named in form["fixed"] stay at their values. The returned x and cov still hold every parameter
+    (in alpha_formula_names order, fixed ones with zero variance); n_params counts the free ones.
+    """
     energy_grid, alpha_grid = np.meshgrid(energies, alpha, indexing="ij")
     ok = np.isfinite(mu) & np.isfinite(mu_err) & (mu_err > 0)
     e_ok, a_ok, y_ok, err_ok = energy_grid[ok], alpha_grid[ok], mu[ok], mu_err[ok]
 
-    def resid(x):
-        return (y_ok - alpha_formula_mu(x, e_ok, a_ok, form)) / err_ok
-
+    names = alpha_formula_names(form)
+    fixed = form.get("fixed", {})
+    free = np.array([name not in fixed for name in names])
     moving = form["moving_pk"]
     heights0 = [0.05, 0.7] + [0.0] * (form["s_degree"] + 1) + [0.1, 0.0, 0.0]
-    lower = [1.0, 0.05, 1.5, 0.05] + ([-6.0] if moving else []) + [-np.inf] * len(heights0)
-    upper = [3.5, 1.5, 7.0, 2.0] + ([6.0] if moving else []) + [np.inf] * len(heights0)
+    lower = np.array([1.0, 0.05, 1.5, 0.05] + ([-6.0] if moving else []) + [-np.inf] * len(heights0))
+    upper = np.array([form.get("e_on_max", 3.5), 1.5, 7.0, 2.0] + ([6.0] if moving else []) + [np.inf] * len(heights0))
+
+    def full(x_free, x_start):
+        x = x_start.copy()
+        x[free] = x_free
+        return x
+
+    def resid(x):
+        return (y_ok - alpha_formula_mu(x, e_ok, a_ok, form, clip=False)) / err_ok
+
     best = None
     for e_pk0 in (2.7, 3.5, 4.5):
         for d_pk0 in ((0.0, 2.0) if moving else (None,)):
-            x0 = [2.0, 0.3, e_pk0, 0.35] + ([d_pk0] if moving else []) + heights0
-            fit = least_squares(resid, x0, bounds=(lower, upper), x_scale="jac", max_nfev=20000)
-            if best is None or fit.cost < best.cost:
-                best = fit
-    r = resid(best.x)
-    return dict(x=best.x, cov=np.linalg.pinv(best.jac.T @ best.jac), form=form,
-                chi2_dof=np.sum(r**2) / (r.size - best.x.size), n_params=best.x.size)
+            x_start = np.array([2.0, 0.3, e_pk0, 0.35] + ([d_pk0] if moving else []) + heights0, dtype=float)
+            for name, value in fixed.items():
+                x_start[names.index(name)] = value
+            fit = least_squares(lambda x_free: resid(full(x_free, x_start)), x_start[free],
+                                bounds=(lower[free], upper[free]), x_scale="jac", max_nfev=20000)
+            if best is None or fit.cost < best[0].cost:
+                best = (fit, full(fit.x, x_start))
+    fit, x = best
+    cov = np.zeros((x.size, x.size))
+    cov[np.ix_(free, free)] = np.linalg.pinv(fit.jac.T @ fit.jac)
+    r = resid(x)
+    return dict(x=x, cov=cov, form=form, names=names, free=free,
+                chi2_dof=np.sum(r**2) / (r.size - fit.x.size), n_params=fit.x.size)
 
 
 def alpha_formula_height(fit, alpha, which):
@@ -958,8 +1009,8 @@ def generate_summary_sim_plots(energies_list, peak_results_list, low_results_lis
     """
     Create a multipage PDF of summary plots for simulation data.
 
-    The per-alpha-bin mu(E) pages use one formula for every bin (Peak PI: 12 params; Tail PI: 11,
-    with the bump energy moving with alpha and a constant slope; see FORMULA_FORMS) and a smoothing spline per bin. The fits use
+    The per-alpha-bin mu(E) pages use one formula for every bin (Peak PI: 12 params; Tail PI: 8, with the bump
+    energy moving with alpha and no slope; see FORMULA_FORMS) and a smoothing spline per bin. The fits use
     fit_energies / fit_*_results when given (process_selection passes MU_FIT_RANGE), else the plotted energies.
     """
     def result_is_valid(res):
@@ -1158,8 +1209,9 @@ def generate_summary_sim_plots(energies_list, peak_results_list, low_results_lis
             fit = fit_alpha_formula(e_fit, alpha_bin_centers, mu_grid, err_grid, FORMULA_FORMS[key])
             bands[key] = dict(mu=mu_grid, err=err_grid, fit=fit,
                               splines=fit_mu_splines(e_fit, mu_grid, err_grid, SPLINE_SMOOTHING[key]))
-            print(f"      {'Peak' if key == 'peak' else 'Tail'} PI formula: {fit['n_params']} params, "
-                  f"chi2/dof = {fit['chi2_dof']:.2f} ({e_fit.min():g}-{e_fit.max():g} keV)")
+            print(f"      {'Peak' if key == 'peak' else 'Tail'} PI formula: {fit['n_params']} params"
+                  f"{formula_fixed_note(fit['form'])}, chi2/dof = {fit['chi2_dof']:.2f} "
+                  f"({e_fit.min():g}-{e_fit.max():g} keV)")
 
         e_fit_plot = np.linspace(energies.min(), energies.max(), 300)
         curve_styles = [("peak", "Peak PI", "deeppink", "-", 2), ("low", "Tail PI", "cornflowerblue", "--", 1.5)]
@@ -1202,10 +1254,13 @@ def generate_summary_sim_plots(energies_list, peak_results_list, low_results_lis
             fit = bands[key]["fit"]
             moving_pk = fit["form"]["moving_pk"]
             x, errors = fit["x"], np.sqrt(np.diag(fit["cov"]))
+            fixed = fit["form"].get("fixed", {})
+            sigma_note = " (fixed)" if "sigma" in fixed else ""
             fig_par = plt.figure(figsize=(12, 15), constrained_layout=True)
             grid = fig_par.add_gridspec(3, 2)
             fig_par.suptitle(f"Formula for {name}:  μ(E, α) = T(E) · [ m(α) + s(α)·(E − 6 keV) + b(α)·B(E) ]\n"
-                             f"{fit['n_params']} parameters, χ²/dof = {fit['chi2_dof']:.2f}", fontsize=15)
+                             f"{fit['n_params']} parameters{formula_fixed_note(fit['form'])}, "
+                             f"χ²/dof = {fit['chi2_dof']:.2f}", fontsize=15)
 
             # The energy shape: turn-on T(E) and bump shape B(E), both between 0 and 1
             ax = fig_par.add_subplot(grid[0, 0])
@@ -1216,7 +1271,7 @@ def generate_summary_sim_plots(energies_list, peak_results_list, low_results_lis
                     e_pk = max(x[2] + x[4] * (a_val - 0.5), 0.1)
                     ax.plot(e_shape, lognormal_bump(e_shape, e_pk, x[3]), color=color, lw=2, ls=ls,
                             label=f"bump shape B(E) at α = {a_val:.2f}: peak at {e_pk:.2f} keV")
-                ax.set_title(f"Energy shape: bump width σ = {x[3]:.2f};\nbump energy moves {x[4]:+.2f} keV per unit α")
+                ax.set_title(f"Energy shape: bump width σ = {x[3]:.2f}{sigma_note};\nbump energy moves {x[4]:+.2f} keV per unit α")
             else:
                 ax.plot(e_shape, lognormal_bump(e_shape, x[2], x[3]), color=color, lw=2,
                         label=f"bump shape B(E): peak at E_pk = {x[2]:.2f} ± {errors[2]:.2f} keV,\nwidth σ = {x[3]:.2f} ± {errors[3]:.2f} (in ln E)")
@@ -1232,6 +1287,8 @@ def generate_summary_sim_plots(energies_list, peak_results_list, low_results_lis
                 ax = fig_par.add_subplot(pos)
                 if which == "s" and fit["form"]["s_degree"] == 0:
                     title = "Slope s: tilt of the plateau around 6 keV (one constant for every α)"
+                if which == "s" and all(f"s{k}" in fixed for k in range(fit["form"]["s_degree"] + 1)):
+                    title = "Slope s: held fixed for this PI selection (no tilt)"
                 fine, fine_err = alpha_formula_height(fit, alpha_fine, which)
                 value, _ = alpha_formula_height(fit, alpha_bin_centers, which)
                 ax.fill_between(alpha_fine, fine - fine_err, fine + fine_err, color=color, alpha=0.2, lw=0, label="±1σ")
@@ -1649,8 +1706,8 @@ def summarize_tail_alpha(outputs_low, pi_low, alpha_low, non_lo, non_hi, n_tail_
 
 
 def summarize_tail_pi_modulation(outputs_low, pi_low, alpha_low, phi_low, non_lo, non_hi,
-                                 nalpha=10, n_tail_pi_bins=TAIL_PI_SUBBINS):
-    """Add low-PI sub-bin modulation grids used by the Tail PI detail PDF."""
+                                 nalpha=10, n_tail_pi_bins=TAIL_PI_SUBBINS, ref_angle=None):
+    """Add low-PI sub-bin modulation grids used by the Tail PI detail PDF (measured along ref_angle if given)."""
     min_events = 100
     pi_edges, pi_centers, alpha_centers, mu_grid, mu_err_grid, nevt_grid = fit_tail_pi_alpha_grid(
         pi_low,
@@ -1661,6 +1718,7 @@ def summarize_tail_pi_modulation(outputs_low, pi_low, alpha_low, phi_low, non_lo
         nalpha=nalpha,
         n_pi_bins=n_tail_pi_bins,
         min_events=min_events,
+        ref_angle=ref_angle,
     )
     outputs_low["tail_pi_edges"] = pi_edges
     outputs_low["tail_pi_centers"] = pi_centers
@@ -1685,6 +1743,20 @@ def describe_selection(selection_label, fits_files):
         )
     else:
         print(f"{selection_label}: {len(fits_files)} FITS files, no parseable energies found")
+
+
+# Settings that change what the per-energy fit caches hold. Every cache stores them; a cache written with other
+# settings (or before this check existed) is moved to <cache dir>/old/ and recomputed, never silently reused.
+CACHE_SETTINGS = {"gain_adc_per_kev": GAIN_ADC_PER_KEV, "pi_channel_kev": PI_CHANNEL_KEV, "tail_mu_angle": "photopeak"}
+
+
+def cache_settings_match(outputs):
+    """True if a loaded cache dict was written with the current CACHE_SETTINGS."""
+    stored = outputs.get("cache_settings")
+    try:
+        return stored is not None and json.loads(str(stored)) == CACHE_SETTINGS
+    except ValueError:
+        return False
 
 
 def process_selection(dataset_root, dataset_name, du_specifier, working_dir, plot_output_dir,
@@ -1721,7 +1793,7 @@ def process_selection(dataset_root, dataset_name, du_specifier, working_dir, plo
     all_energies_for_selection = []
     all_peak_results_for_selection = []
     all_low_results_for_selection = []
-    stats = {"cached": 0, "computed": 0, "skipped": 0, "errors": 0}
+    stats = {"cached": 0, "computed": 0, "stale": 0, "skipped": 0, "errors": 0}
 
     output_pdf_individual = plot_output_dir / f'process-all-sim-{selection_label}.pdf'
     pdf = None
@@ -1737,12 +1809,25 @@ def process_selection(dataset_root, dataset_name, du_specifier, working_dir, plo
         cache_path_low = cache_dir / f"{base_name}-low.npz"
 
         try:
-            if cache_path_peak.exists() and cache_path_low.exists() and not force_recompute:
+            use_cache = cache_path_peak.exists() and cache_path_low.exists() and not force_recompute
+            if use_cache:
                 with np.load(cache_path_peak, allow_pickle=True) as data:
                     outputs_peak = {key: data[key].item() if data[key].ndim == 0 else data[key] for key in data}
                 with np.load(cache_path_low, allow_pickle=True) as data:
                     outputs_low = {key: data[key].item() if data[key].ndim == 0 else data[key] for key in data}
+                if not (cache_settings_match(outputs_peak) and cache_settings_match(outputs_low)):
+                    # Written with other settings (e.g. the old 3000 ADC/keV gain): keep it in old/ and recompute.
+                    stale_dir = cache_dir / "old"
+                    stale_dir.mkdir(exist_ok=True)
+                    for path in (cache_path_peak, cache_path_low):
+                        path.replace(stale_dir / path.name)
+                    if stats["stale"] == 0:
+                        tqdm.write(f"{selection_label}: caches made with other settings are moved to {stale_dir} "
+                                   "and recomputed")
+                    stats["stale"] += 1
+                    use_cache = False
 
+            if use_cache:
                 tail_pi_required_keys = {
                     "tail_pi_mu_grid",
                     "tail_pi_mu_err_grid",
@@ -1771,7 +1856,8 @@ def process_selection(dataset_root, dataset_name, du_specifier, working_dir, plo
                             pi_low, _, alpha_low, phi_low = extract_common_data(d, non_lo, non_hi, bgflag=False)
                             if tail_pi_cache_stale or "alpha_pi_low_centers" not in outputs_low:
                                 summarize_tail_alpha(outputs_low, pi_low, alpha_low, non_lo, non_hi)
-                            summarize_tail_pi_modulation(outputs_low, pi_low, alpha_low, phi_low, non_lo, non_hi)
+                            summarize_tail_pi_modulation(outputs_low, pi_low, alpha_low, phi_low, non_lo, non_hi,
+                                                         ref_angle=outputs_peak.get("phase_angle"))
                             np.savez_compressed(cache_path_low, **outputs_low)
                 elif "tail_pi_min_events" not in outputs_low:
                     outputs_low["tail_pi_min_events"] = 100
@@ -1813,18 +1899,23 @@ def process_selection(dataset_root, dataset_name, du_specifier, working_dir, plo
             outputs_peak, fit_figs_peak = fit_mu_alpha(
                 d, peak_lo, peak_hi, nalpha=10, title=title_pk, make_plots=generate_individual_plots
             )
+            # Tail mu is measured along the photopeak's polarization angle: both see the same beam, and the
+            # photopeak's angle is far better determined than the tail's own.
             outputs_low, fit_figs_low = fit_mu_alpha(
-                d, non_lo, non_hi, nalpha=10, title=title_non, make_plots=generate_individual_plots
+                d, non_lo, non_hi, nalpha=10, title=title_non, make_plots=generate_individual_plots,
+                ref_angle=outputs_peak["phase_angle"]
             )
 
             pi_low, _, alpha_low, phi_low = extract_common_data(d, non_lo, non_hi, bgflag=False)
             summarize_tail_alpha(outputs_low, pi_low, alpha_low, non_lo, non_hi)
-            summarize_tail_pi_modulation(outputs_low, pi_low, alpha_low, phi_low, non_lo, non_hi)
+            summarize_tail_pi_modulation(outputs_low, pi_low, alpha_low, phi_low, non_lo, non_hi,
+                                         ref_angle=outputs_peak["phase_angle"])
 
             all_energies_for_selection.append(e_kev_current_file)
             all_peak_results_for_selection.append(outputs_peak)
             all_low_results_for_selection.append(outputs_low)
 
+            outputs_peak["cache_settings"] = outputs_low["cache_settings"] = json.dumps(CACHE_SETTINGS, sort_keys=True)
             np.savez_compressed(cache_path_peak, **outputs_peak)
             np.savez_compressed(cache_path_low, **outputs_low)
             stats["computed"] += 1
@@ -1897,7 +1988,8 @@ def process_selection(dataset_root, dataset_name, du_specifier, working_dir, plo
 
     print(
         f"--- Processing complete for {selection_label}: "
-        f"cached={stats['cached']}, computed={stats['computed']}, "
+        f"cached={stats['cached']}, computed={stats['computed']} "
+        f"(replacing {stats['stale']} caches made with other settings), "
         f"skipped={stats['skipped']}, errors={stats['errors']} ---"
     )
     return True
